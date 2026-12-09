@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"net/http"
 	"os/signal"
@@ -13,6 +12,7 @@ import (
 	"github.com/amirh55/3xui-sales-bot/internal/config"
 	"github.com/amirh55/3xui-sales-bot/internal/oxapay"
 	"github.com/amirh55/3xui-sales-bot/internal/store"
+	"github.com/amirh55/3xui-sales-bot/internal/web"
 	"github.com/amirh55/3xui-sales-bot/internal/xui"
 )
 
@@ -34,32 +34,23 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		stats, _ := st.GetStats(r.Context())
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "ok",
-			"stats":  stats,
-		})
-	})
-
-	srv := &http.Server{
-		Addr:              cfg.WebListenAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	go func() {
-		log.Printf("Health server listening on %s", cfg.WebListenAddr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("health server error: %v", err)
-		}
-	}()
-
 	tgBot, err := bot.New(cfg, st, panel, oxa)
 	if err != nil {
 		log.Fatalf("telegram bot init error: %v", err)
 	}
+
+	webSrv := web.NewServer(cfg, st, panel, tgBot)
+	srv := &http.Server{
+		Addr:              cfg.WebListenAddr,
+		Handler:           webSrv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Printf("Web admin panel listening on %s (user: %s)", cfg.WebListenAddr, cfg.WebAdminUser)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("web server error: %v", err)
+		}
+	}()
 
 	if err := tgBot.Run(ctx); err != nil {
 		log.Fatalf("bot run error: %v", err)

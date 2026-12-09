@@ -43,6 +43,9 @@ type Config struct {
 	OxaPayFeeByPayer    bool
 	DollarRateToman     int64
 	WebListenAddr       string
+	WebAdminUser        string
+	WebAdminPassword    string
+	WebCookieSecure     bool
 	DefaultPlans        []DefaultPlan
 }
 
@@ -104,6 +107,12 @@ func Load() (*Config, error) {
 
 	dollarRate, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv("DOLLAR_RATE_TOMAN")), 10, 64)
 
+	webUser := strings.TrimSpace(os.Getenv("WEB_ADMIN_USER"))
+	if webUser == "" {
+		webUser = "admin"
+	}
+	webPass := strings.TrimSpace(os.Getenv("WEB_ADMIN_PASSWORD"))
+
 	return &Config{
 		BotToken:            token,
 		AdminIDs:            adminIDs,
@@ -124,6 +133,9 @@ func Load() (*Config, error) {
 		OxaPayFeeByPayer:    parseBool(os.Getenv("OXAPAY_FEE_BY_PAYER"), true),
 		DollarRateToman:     dollarRate,
 		WebListenAddr:       webAddr,
+		WebAdminUser:        webUser,
+		WebAdminPassword:    webPass,
+		WebCookieSecure:     parseBool(os.Getenv("WEB_COOKIE_SECURE"), true),
 		DefaultPlans:        plans,
 	}, nil
 }

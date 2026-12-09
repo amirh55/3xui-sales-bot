@@ -902,6 +902,10 @@ func (b *Bot) showTestInboundSelector(ctx context.Context, uid int64) {
 	_, _ = b.api.Send(m)
 }
 
+func (b *Bot) NotifyUser(chatID int64, text string) {
+	b.sendText(chatID, text)
+}
+
 func (b *Bot) sendText(chatID int64, text string) {
 	_, _ = b.api.Send(tgbotapi.NewMessage(chatID, text))
 }

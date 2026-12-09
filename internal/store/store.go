@@ -492,3 +492,92 @@ func (s *Store) AllUserIDs(ctx context.Context) ([]int64, error) {
 	}
 	return ids, rows.Err()
 }
+
+type User struct {
+	TelegramID   int64
+	Username     string
+	FullName     string
+	TrialClaimed bool
+	CreatedAt    string
+}
+
+func (s *Store) ListUsers(ctx context.Context, limit int) ([]User, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT telegram_id, username, full_name, trial_claimed, created_at
+		FROM users ORDER BY created_at DESC LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		var u User
+		var claimed int
+		if err := rows.Scan(&u.TelegramID, &u.Username, &u.FullName, &claimed, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		u.TrialClaimed = claimed != 0
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAllOrders(ctx context.Context, limit int) ([]Order, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, username, status, receipt_file_id, oxapay_track_id, created_at
+		FROM orders ORDER BY id DESC LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Order
+	for rows.Next() {
+		var o Order
+		if err := rows.Scan(&o.ID, &o.TelegramID, &o.PlanID, &o.RenewalAccountID, &o.Protocol, &o.VolumeGB, &o.Months, &o.DurationDays, &o.LimitIP, &o.Price, &o.PriceUSD, &o.InboundID, &o.Username, &o.Status, &o.ReceiptFileID, &o.OxaPayTrackID, &o.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAllAccounts(ctx context.Context, limit int) ([]Account, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, telegram_id, order_id, inbound_id, protocol, username, panel_identity, credential, sub_id, volume_gb, expiry_ms, status, created_at
+		FROM accounts ORDER BY id DESC LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Account
+	for rows.Next() {
+		var a Account
+		if err := rows.Scan(&a.ID, &a.TelegramID, &a.OrderID, &a.InboundID, &a.Protocol, &a.Username, &a.PanelIdentity, &a.Credential, &a.SubID, &a.VolumeGB, &a.ExpiryMS, &a.Status, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) TogglePlan(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE plans SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, id)
+	return err
+}
