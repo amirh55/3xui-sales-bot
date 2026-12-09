@@ -1,6 +1,7 @@
 package xui
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -277,6 +278,81 @@ func (c *Client) ExistingUsernames(ctx context.Context, inboundIDs []int) (map[s
 	return names, nil
 }
 
+func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (*apiResponse, int, error) {
+	if c.apiToken == "" {
+		c.mu.Lock()
+		needLogin := !c.loggedIn
+		c.mu.Unlock()
+		if needLogin {
+			if err := c.Login(ctx); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, err
+	}
+	sendJSON := func() (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if c.apiToken != "" {
+			req.Header.Set("Authorization", "Bearer "+c.apiToken)
+		}
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Accept", "application/json")
+		return c.http.Do(req)
+	}
+
+	resp, err := sendJSON()
+	if err != nil {
+		return nil, 0, err
+	}
+	if c.apiToken == "" && (resp.StatusCode == http.StatusUnauthorized || (resp.StatusCode >= 300 && resp.StatusCode < 400)) {
+		resp.Body.Close()
+		c.mu.Lock()
+		c.loggedIn = false
+		c.mu.Unlock()
+		if err := c.Login(ctx); err != nil {
+			return nil, 0, err
+		}
+		resp, err = sendJSON()
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, http.StatusNotFound, errors.New("404")
+	}
+	res, err := decodeAPIResponse(resp)
+	return res, resp.StatusCode, err
+}
+
+func (c *Client) AddClientToInbounds(ctx context.Context, inboundIDs []int, client map[string]any) error {
+	_, status, err := c.doJSON(ctx, http.MethodPost, "/panel/api/clients/add", map[string]any{
+		"client":     client,
+		"inboundIds": inboundIDs,
+	})
+	if err == nil {
+		return nil
+	}
+	if status != http.StatusNotFound {
+		return err
+	}
+	// Fallback to standard 3x-ui /panel/api/inbounds/addClient
+	for _, iid := range inboundIDs {
+		if err := c.AddClient(ctx, iid, client); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *Client) AddClient(ctx context.Context, inboundID int, client map[string]any) error {
 	payload, err := json.Marshal(map[string]any{"clients": []map[string]any{client}})
 	if err != nil {
@@ -290,6 +366,15 @@ func (c *Client) AddClient(ctx context.Context, inboundID int, client map[string
 }
 
 func (c *Client) UpdateClient(ctx context.Context, inboundID int, identity string, client map[string]any) error {
+	if email, ok := client["email"].(string); ok && email != "" {
+		_, status, err := c.doJSON(ctx, http.MethodPost, "/panel/api/clients/update/"+url.PathEscape(email), client)
+		if err == nil {
+			return nil
+		}
+		if status != http.StatusNotFound {
+			return err
+		}
+	}
 	payload, err := json.Marshal(map[string]any{"clients": []map[string]any{client}})
 	if err != nil {
 		return err
@@ -306,6 +391,19 @@ func (c *Client) DeleteClient(ctx context.Context, inboundID int, identity strin
 	path := fmt.Sprintf("/panel/api/inbounds/%d/delClient/%s", inboundID, url.PathEscape(identity))
 	_, err := c.doForm(ctx, http.MethodPost, path, nil)
 	return err
+}
+
+func (c *Client) DeleteClientByEmail(ctx context.Context, email string, inboundID int, identity string) error {
+	if strings.TrimSpace(email) != "" {
+		_, status, err := c.doJSON(ctx, http.MethodPost, "/panel/api/clients/del/"+url.PathEscape(email), map[string]any{})
+		if err == nil {
+			return nil
+		}
+		if status != http.StatusNotFound {
+			return err
+		}
+	}
+	return c.DeleteClient(ctx, inboundID, identity)
 }
 
 func (c *Client) ResetClientTraffic(ctx context.Context, inboundID int, email string) error {
@@ -333,6 +431,12 @@ func (c *Client) GetClientTraffic(ctx context.Context, identity, email string) (
 	identity = strings.TrimSpace(identity)
 
 	if email != "" {
+		if res, err := c.doForm(ctx, http.MethodGet, "/panel/api/clients/traffic/"+url.PathEscape(email), nil); err == nil && len(res.Obj) > 0 && res.Obj[0] == '{' {
+			var tr ClientTraffic
+			if json.Unmarshal(res.Obj, &tr) == nil {
+				return &tr, nil
+			}
+		}
 		res, err := c.doForm(ctx, http.MethodGet, "/panel/api/inbounds/getClientTraffics/"+url.PathEscape(email), nil)
 		if err == nil && len(res.Obj) > 0 && res.Obj[0] == '{' {
 			var tr ClientTraffic

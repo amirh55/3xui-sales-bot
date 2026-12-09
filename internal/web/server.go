@@ -10,7 +10,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"log"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -85,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/orders", s.requirePerm("orders", s.handleOrders))
 	mux.HandleFunc("/orders/approve", s.requirePerm("orders", s.handleOrderApprove))
 	mux.HandleFunc("/orders/reject", s.requirePerm("orders", s.handleOrderReject))
+	mux.HandleFunc("/orders/receipt", s.requirePerm("orders", s.handleOrderReceipt))
 	mux.HandleFunc("/reports/export.csv", s.requirePerm("orders", s.handleReportCSV))
 	mux.HandleFunc("/accounts", s.requirePerm("accounts", s.handleAccounts))
 	mux.HandleFunc("/accounts/delete", s.requirePerm("accounts", s.handleAccountDelete))
@@ -357,8 +362,8 @@ func (s *Server) handleOrderApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	oid, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
 	o, err := s.store.GetOrder(r.Context(), oid)
-	if err != nil || (o.Status != "review" && o.Status != "awaiting_receipt") {
-		http.Redirect(w, r, "/orders?msg=سفارش+قابل+تأیید+نیست", http.StatusSeeOther)
+	if err != nil || (o.Status != "review" && o.Status != "awaiting_receipt" && o.Status != "failed") {
+		http.Redirect(w, r, "/orders?msg="+url.QueryEscape("سفارش قابل تأیید نیست"), http.StatusSeeOther)
 		return
 	}
 
@@ -369,12 +374,13 @@ func (s *Server) handleOrderApprove(w http.ResponseWriter, r *http.Request) {
 	if o.RenewalAccountID > 0 {
 		acc, err := s.store.GetAccount(r.Context(), o.RenewalAccountID)
 		if err != nil {
-			http.Redirect(w, r, "/orders?msg=اکانت+مبدا+یافت+نشد", http.StatusSeeOther)
+			http.Redirect(w, r, "/orders?msg="+url.QueryEscape("اکانت مبدا یافت نشد"), http.StatusSeeOther)
 			return
 		}
 		newExp, err := service.RenewPanelAccount(r.Context(), s.panel, acc.InboundID, acc.Protocol, acc.PanelIdentity, acc.ExpiryMS, days, o.VolumeGB)
 		if err != nil {
-			http.Redirect(w, r, "/orders?msg=خطا+در+تمدید+پنل", http.StatusSeeOther)
+			log.Printf("order #%d renew error: %v", o.ID, err)
+			http.Redirect(w, r, "/orders?msg="+url.QueryEscape("خطا در تمدید: "+err.Error()), http.StatusSeeOther)
 			return
 		}
 		_ = s.store.UpdateAccountExpiryAndVolume(r.Context(), acc.ID, newExp, o.VolumeGB)
@@ -382,15 +388,16 @@ func (s *Server) handleOrderApprove(w http.ResponseWriter, r *http.Request) {
 		if s.notifier != nil {
 			s.notifier.NotifyUser(o.TelegramID, fmt.Sprintf("✅ اشتراک %s شما با موفقیت تمدید شد.", acc.Username))
 		}
-		http.Redirect(w, r, "/orders?msg=تمدید+انجام+شد", http.StatusSeeOther)
+		http.Redirect(w, r, "/orders?msg="+url.QueryEscape("تمدید انجام شد"), http.StatusSeeOther)
 		return
 	}
 
 	effCfg := s.effectiveConfig(r.Context())
 	connText, err := service.ProvisionOrderAccounts(r.Context(), s.panel, s.store, effCfg, o)
 	if err != nil {
+		log.Printf("order #%d provision error: %v", o.ID, err)
 		_ = s.store.SetOrderStatus(r.Context(), o.ID, "failed")
-		http.Redirect(w, r, "/orders?msg=خطا+در+ساخت+اکانت+پنل", http.StatusSeeOther)
+		http.Redirect(w, r, "/orders?msg="+url.QueryEscape("خطا در ساخت اکانت: "+err.Error()), http.StatusSeeOther)
 		return
 	}
 	_ = s.store.SetOrderStatus(r.Context(), o.ID, "paid")
@@ -416,6 +423,20 @@ func (s *Server) handleOrderReject(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/orders?msg=سفارش+رد+شد", http.StatusSeeOther)
 }
 
+func (s *Server) handleOrderReceipt(w http.ResponseWriter, r *http.Request) {
+	oid, _ := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+	if oid <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	path := filepath.Join(filepath.Dir(s.cfg.DatabasePath), "receipts", fmt.Sprintf("order-%d.jpg", oid))
+	if _, err := os.Stat(path); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, path)
+}
+
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	accounts, _ := s.store.ListAllAccounts(r.Context(), 200)
 	s.renderPage(w, r, "accounts", map[string]any{
@@ -432,7 +453,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 	aid, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
 	if acc, err := s.store.GetAccount(r.Context(), aid); err == nil {
 		if s.panel != nil {
-			_ = s.panel.DeleteClient(r.Context(), acc.InboundID, acc.PanelIdentity)
+			_ = s.panel.DeleteClientByEmail(r.Context(), acc.Username, acc.InboundID, acc.PanelIdentity)
 		}
 		_ = s.store.DeleteAccount(r.Context(), aid)
 	}
@@ -780,8 +801,9 @@ const templatesHTML = `
       <td>{{.ID}}</td><td>{{.TelegramID}}</td><td>{{.Username}}</td><td>{{upper .Protocol}}</td>
       <td>{{fmtVol .VolumeGB}} / {{.DurationDays}} روز</td><td>{{.Price}}</td>
       <td><span class="badge">{{.Status}}</span></td>
-      <td style="display:flex;gap:6px">
-        {{if or (eq .Status "review") (eq .Status "awaiting_receipt")}}
+      <td style="display:flex;gap:6px;flex-wrap:wrap">
+        {{if .ReceiptFileID}}<a class="btn btn-sm btn-ghost" href="/orders/receipt?id={{.ID}}" target="_blank">🖼️ رسید</a>{{end}}
+        {{if or (eq .Status "review") (eq .Status "awaiting_receipt") (eq .Status "failed")}}
         <form method="post" action="/orders/approve" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
           <button class="btn btn-ok btn-sm" type="submit">تأیید و ساخت</button>

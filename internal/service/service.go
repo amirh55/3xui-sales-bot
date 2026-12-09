@@ -202,7 +202,7 @@ func CreatePanelAccountWithSubID(
 		client["method"] = ""
 	}
 
-	if err := panel.AddClient(ctx, inboundID, client); err != nil {
+	if err := panel.AddClientToInbounds(ctx, []int{inboundID}, client); err != nil {
 		return nil, err
 	}
 

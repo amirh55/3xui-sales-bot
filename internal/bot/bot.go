@@ -5,7 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -470,6 +474,7 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 		}
 		oid := sess.orderID
 		b.clearSession(uid)
+		go b.saveReceiptFile(oid, fileID)
 		b.sendText(uid, fmt.Sprintf("رسید سفارش #%d ثبت شد و پس از تأیید مدیر، سرویس شما ارسال می‌شود.", oid))
 		b.notifyAdminsNewReceipt(ctx, oid, fileID)
 
@@ -1237,6 +1242,30 @@ func (b *Bot) showTestInboundSelector(ctx context.Context, uid int64) {
 	m := tgbotapi.NewMessage(uid, "Inbound مورد نظر برای اکانت تست را انتخاب کنید:")
 	m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
 	_, _ = b.api.Send(m)
+}
+
+func (b *Bot) saveReceiptFile(orderID int64, fileID string) {
+	fileURL, err := b.api.GetFileDirectURL(fileID)
+	if err != nil {
+		return
+	}
+	resp, err := http.Get(fileURL)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	dir := filepath.Join(filepath.Dir(b.cfg.DatabasePath), "receipts")
+	_ = os.MkdirAll(dir, 0o755)
+	dest := filepath.Join(dir, fmt.Sprintf("order-%d.jpg", orderID))
+	f, err := os.Create(dest)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = io.Copy(f, io.LimitReader(resp.Body, 10<<20))
 }
 
 func (b *Bot) NotifyUser(chatID int64, text string) {
