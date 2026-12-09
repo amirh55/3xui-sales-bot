@@ -13,6 +13,7 @@ import (
 	"github.com/amirh55/3xui-sales-bot/internal/oxapay"
 	"github.com/amirh55/3xui-sales-bot/internal/store"
 	"github.com/amirh55/3xui-sales-bot/internal/web"
+	"github.com/amirh55/3xui-sales-bot/internal/worker"
 	"github.com/amirh55/3xui-sales-bot/internal/xui"
 )
 
@@ -38,6 +39,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("telegram bot init error: %v", err)
 	}
+
+	worker.Start(ctx, st, cfg.BackupDir, tgBot)
 
 	webSrv := web.NewServer(cfg, st, panel, tgBot)
 	srv := &http.Server{

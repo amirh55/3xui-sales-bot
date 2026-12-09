@@ -171,7 +171,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return s.migrateFeatures(ctx)
 }
 
 func (s *Store) seedPlans(ctx context.Context, defaults []config.DefaultPlan) error {

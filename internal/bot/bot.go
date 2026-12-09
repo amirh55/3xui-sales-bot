@@ -2,6 +2,8 @@ package bot
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"regexp"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/amirh55/3xui-sales-bot/internal/config"
+	"github.com/amirh55/3xui-sales-bot/internal/gateways"
 	"github.com/amirh55/3xui-sales-bot/internal/oxapay"
 	"github.com/amirh55/3xui-sales-bot/internal/service"
 	"github.com/amirh55/3xui-sales-bot/internal/store"
@@ -21,12 +24,12 @@ import (
 var usernameRe = regexp.MustCompile(`^[A-Za-z0-9_]{3,32}$`)
 
 type userSession struct {
-	step          string
-	planID        int64
-	orderID       int64
-	accountID     int64
-	newPlanDraft  store.Plan
-	broadcastText string
+	step             string
+	planID           int64
+	dynamicServiceID int64
+	customVolumeGB   int
+	orderID          int64
+	accountID        int64
 }
 
 type Bot struct {
@@ -97,6 +100,13 @@ func (b *Bot) isAdmin(uid int64) bool {
 }
 
 func (b *Bot) handleUpdate(ctx context.Context, upd tgbotapi.Update) {
+	if upd.PreCheckoutQuery != nil {
+		_, _ = b.api.Request(tgbotapi.PreCheckoutConfig{
+			PreCheckoutQueryID: upd.PreCheckoutQuery.ID,
+			OK:                 true,
+		})
+		return
+	}
 	if upd.CallbackQuery != nil {
 		b.handleCallback(ctx, upd.CallbackQuery)
 		return
@@ -109,10 +119,20 @@ func (b *Bot) handleUpdate(ctx context.Context, upd tgbotapi.Update) {
 	fullName := strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
 	_ = b.store.UpsertUser(ctx, uid, msg.From.UserName, fullName)
 
+	if msg.SuccessfulPayment != nil {
+		b.handleStarsSuccess(ctx, uid, msg.SuccessfulPayment.InvoicePayload)
+		return
+	}
+
 	if msg.IsCommand() {
 		switch msg.Command() {
 		case "start":
 			b.clearSession(uid)
+			if arg := strings.TrimSpace(msg.CommandArguments()); arg != "" {
+				if refID, err := strconv.ParseInt(strings.TrimPrefix(arg, "ref_"), 10, 64); err == nil {
+					_ = b.store.SetReferredByIfNew(ctx, uid, refID)
+				}
+			}
 			b.sendMainMenu(uid, "به ربات فروش VPN (متصل به پنل 3x-ui) خوش آمدید. یکی از گزینه‌های زیر را انتخاب کنید:")
 		case "admin":
 			if !b.isAdmin(uid) {
@@ -121,6 +141,24 @@ func (b *Bot) handleUpdate(ctx context.Context, upd tgbotapi.Update) {
 			}
 			b.clearSession(uid)
 			b.sendAdminMenu(uid)
+		case "reply":
+			if !b.isAdmin(uid) {
+				return
+			}
+			parts := strings.SplitN(strings.TrimSpace(msg.CommandArguments()), " ", 2)
+			if len(parts) != 2 {
+				b.sendText(uid, "فرمت: /reply <ticket_id> <متن پاسخ>")
+				return
+			}
+			tid, _ := strconv.ParseInt(parts[0], 10, 64)
+			t, _, err := b.store.GetSupportTicket(ctx, tid)
+			if err != nil {
+				b.sendText(uid, "تیکت پیدا نشد.")
+				return
+			}
+			_ = b.store.AddSupportMessage(ctx, tid, "admin", parts[1])
+			b.sendText(t.TelegramID, fmt.Sprintf("📩 پاسخ پشتیبانی به تیکت #%d:\n%s", tid, parts[1]))
+			b.sendText(uid, fmt.Sprintf("پاسخ برای تیکت #%d ارسال شد.", tid))
 		default:
 			b.sendMainMenu(uid, "دستور ناشناخته است. از منوی زیر استفاده کنید:")
 		}
@@ -138,7 +176,11 @@ func (b *Bot) sendMainMenu(chatID int64, text string) {
 		},
 		{
 			tgbotapi.NewInlineKeyboardButtonData("📱 سرویس‌های من", "account:list"),
-			tgbotapi.NewInlineKeyboardButtonData("💬 پشتیبانی", "support:info"),
+			tgbotapi.NewInlineKeyboardButtonData("👛 کیف پول و دعوت", "wallet:info"),
+		},
+		{
+			tgbotapi.NewInlineKeyboardButtonData("🌐 پنل وب من", "portal:link"),
+			tgbotapi.NewInlineKeyboardButtonData("💬 پشتیبانی (تیکت)", "support:new"),
 		},
 	}
 	if b.isAdmin(chatID) {
@@ -188,6 +230,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 	case strings.HasPrefix(data, "buy:plan:"):
 		pid, _ := strconv.ParseInt(strings.TrimPrefix(data, "buy:plan:"), 10, 64)
 		b.startPurchase(ctx, uid, pid)
+	case strings.HasPrefix(data, "buy:dyn:"):
+		did, _ := strconv.ParseInt(strings.TrimPrefix(data, "buy:dyn:"), 10, 64)
+		b.startDynamicPurchase(ctx, uid, did)
 	case data == "trial:claim":
 		b.handleTrial(ctx, uid)
 	case data == "account:list":
@@ -205,17 +250,42 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 			pid, _ := strconv.ParseInt(parts[1], 10, 64)
 			b.createRenewalOrder(ctx, uid, aid, pid)
 		}
+	case data == "wallet:info":
+		b.showWalletAndReferral(ctx, uid)
+	case data == "portal:link":
+		b.sendCustomerPortalLink(ctx, uid)
+	case data == "support:new":
+		sess := b.getSession(uid)
+		sess.step = "await_support_ticket"
+		b.sendText(uid, "لطفاً پیام پشتیبانی خود را (همراه با نام کاربری سرویس در صورت نیاز) ارسال کنید تا تیکت ثبت شود:")
+	case strings.HasPrefix(data, "pay:discount:"):
+		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:discount:"), 10, 64)
+		sess := b.getSession(uid)
+		sess.orderID = oid
+		sess.step = "await_discount"
+		b.sendText(uid, "کد تخفیف خود را وارد کنید:")
 	case strings.HasPrefix(data, "pay:card:"):
 		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:card:"), 10, 64)
 		b.selectCardPayment(ctx, uid, oid)
+	case strings.HasPrefix(data, "pay:wallet:"):
+		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:wallet:"), 10, 64)
+		b.payWithWallet(ctx, uid, oid)
 	case strings.HasPrefix(data, "pay:oxapay:"):
 		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:oxapay:"), 10, 64)
 		b.startOxaPayPayment(ctx, uid, oid)
 	case strings.HasPrefix(data, "pay:oxacheck:"):
 		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:oxacheck:"), 10, 64)
 		b.checkOxaPayPayment(ctx, uid, oid)
-	case data == "support:info":
-		b.sendText(uid, "برای دریافت پشتیبانی، پیام خود را با ذکر نام کاربری سرویس ارسال کنید تا ادمین بررسی کند.")
+	case strings.HasPrefix(data, "pay:gw:"):
+		parts := strings.Split(strings.TrimPrefix(data, "pay:gw:"), ":")
+		if len(parts) == 2 {
+			provider := parts[0]
+			oid, _ := strconv.ParseInt(parts[1], 10, 64)
+			b.startIranGatewayPayment(ctx, uid, provider, oid)
+		}
+	case strings.HasPrefix(data, "pay:stars:"):
+		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:stars:"), 10, 64)
+		b.startStarsPayment(ctx, uid, oid)
 
 	// Admin callbacks
 	case data == "admin:menu":
@@ -252,7 +322,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		if b.isAdmin(uid) {
 			sess := b.getSession(uid)
 			sess.step = "admin_add_plan"
-			b.sendText(uid, "اطلاعات پلن جدید را در یک خط با فرمت زیر بفرستید:\n`code | عنوان | protocol | volume_gb | months | price | inbound_id`\nمثال:\n`vless-1m-20g | VLESS 1 ماهه 20 گیگ | vless | 20 | 1 | 120000 | 1`")
+			b.sendText(uid, "اطلاعات پلن جدید را در یک خط با فرمت زیر بفرستید:\n`code | عنوان | protocol | volume_gb | days | price | inbound_id`")
 		}
 	case strings.HasPrefix(data, "admin:plan:del:"):
 		if b.isAdmin(uid) {
@@ -285,6 +355,22 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 	sess := b.getSession(uid)
 
 	switch sess.step {
+	case "await_dyn_volume":
+		ds, err := b.store.GetDynamicService(ctx, sess.dynamicServiceID)
+		if err != nil {
+			b.clearSession(uid)
+			b.sendText(uid, "سرویس یافت نشد.")
+			return
+		}
+		vol, err := strconv.Atoi(strings.TrimSpace(msg.Text))
+		if err != nil || vol < ds.MinGB || vol > ds.MaxGB {
+			b.sendText(uid, fmt.Sprintf("حجم باید عددی بین %d تا %d گیگابایت باشد:", ds.MinGB, ds.MaxGB))
+			return
+		}
+		sess.customVolumeGB = vol
+		sess.step = "await_username"
+		b.sendText(uid, fmt.Sprintf("حجم انتخابی: %d GB (مبلغ: %d تومان)\nحالا یک نام کاربری انگلیسی (۳ تا ۳۲ کاراکتر) وارد کنید:", vol, int64(vol)*ds.PricePerGB))
+
 	case "await_username":
 		username := strings.TrimSpace(msg.Text)
 		if !usernameRe.MatchString(username) {
@@ -300,26 +386,73 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 			b.sendText(uid, "این نام کاربری قبلاً ثبت شده است. نام دیگری وارد کنید:")
 			return
 		}
-		plan, err := b.store.GetPlan(ctx, sess.planID)
+
+		var inboundID int
+		var priceToman int64
+		var priceUSD float64
+		var oid int64
+
+		if sess.dynamicServiceID > 0 {
+			ds, err := b.store.GetDynamicService(ctx, sess.dynamicServiceID)
+			if err != nil {
+				b.clearSession(uid)
+				b.sendText(uid, "سرویس یافت نشد.")
+				return
+			}
+			inboundID = ds.InboundID
+			existingPanel, err := b.panel.ExistingUsernames(ctx, []int{inboundID})
+			if err == nil && existingPanel[strings.ToLower(username)] {
+				b.sendText(uid, "این نام کاربری در پنل 3x-ui وجود دارد. نام دیگری وارد کنید:")
+				return
+			}
+			oid, err = b.store.CreateCustomOrder(ctx, uid, ds, sess.customVolumeGB, username)
+			if err != nil {
+				b.sendText(uid, "خطا در ثبت سفارش: "+err.Error())
+				return
+			}
+			priceToman = int64(sess.customVolumeGB) * ds.PricePerGB
+			priceUSD = float64(sess.customVolumeGB) * ds.PriceUSDPerGB
+		} else {
+			plan, err := b.store.GetPlan(ctx, sess.planID)
+			if err != nil {
+				b.sendText(uid, "پلن یافت نشد.")
+				b.clearSession(uid)
+				return
+			}
+			inboundID = plan.InboundID
+			existingPanel, err := b.panel.ExistingUsernames(ctx, []int{inboundID})
+			if err == nil && existingPanel[strings.ToLower(username)] {
+				b.sendText(uid, "این نام کاربری در پنل 3x-ui وجود دارد. نام دیگری وارد کنید:")
+				return
+			}
+			oid, err = b.store.CreateOrder(ctx, uid, plan, username)
+			if err != nil {
+				b.sendText(uid, "خطا در ثبت سفارش: "+err.Error())
+				return
+			}
+			priceToman = plan.Price
+			priceUSD = plan.PriceUSD
+		}
+
+		sess.orderID = oid
+		sess.step = "await_receipt"
+		b.showPaymentOptions(ctx, uid, oid, priceToman, priceUSD)
+
+	case "await_discount":
+		oid := sess.orderID
+		newPrice, pct, err := b.store.ApplyDiscountToOrder(ctx, oid, msg.Text)
 		if err != nil {
-			b.sendText(uid, "پلن یافت نشد.")
+			b.sendText(uid, "❌ "+err.Error())
+			return
+		}
+		o, err := b.store.GetOrder(ctx, oid)
+		if err != nil {
 			b.clearSession(uid)
 			return
 		}
-		existingPanel, err := b.panel.ExistingUsernames(ctx, []int{plan.InboundID})
-		if err == nil && existingPanel[strings.ToLower(username)] {
-			b.sendText(uid, "این نام کاربری در پنل 3x-ui وجود دارد. نام دیگری وارد کنید:")
-			return
-		}
-
-		oid, err := b.store.CreateOrder(ctx, uid, plan, username)
-		if err != nil {
-			b.sendText(uid, "خطا در ثبت سفارش: "+err.Error())
-			return
-		}
-		sess.orderID = oid
 		sess.step = "await_receipt"
-		b.showPaymentOptions(ctx, uid, oid, plan.Price, plan.PriceUSD)
+		b.sendText(uid, fmt.Sprintf("✅ کد تخفیف (%d%%) اعمال شد! مبلغ جدید: %d تومان", pct, newPrice))
+		b.showPaymentOptions(ctx, uid, oid, o.Price, o.PriceUSD)
 
 	case "await_receipt":
 		fileID := ""
@@ -341,6 +474,23 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 		b.sendText(uid, fmt.Sprintf("رسید سفارش #%d ثبت شد و پس از تأیید مدیر، سرویس شما ارسال می‌شود.", oid))
 		b.notifyAdminsNewReceipt(ctx, oid, fileID)
 
+	case "await_support_ticket":
+		text := strings.TrimSpace(msg.Text)
+		b.clearSession(uid)
+		if text == "" {
+			b.sendText(uid, "متن پیام خالی است.")
+			return
+		}
+		tid, err := b.store.CreateSupportTicket(ctx, uid, "پشتیبانی تلگرام", text)
+		if err != nil {
+			b.sendText(uid, "خطا در ثبت تیکت.")
+			return
+		}
+		b.sendText(uid, fmt.Sprintf("✅ تیکت #%d ثبت شد. همکاران ما به‌زودی پاسخ خواهند داد.", tid))
+		for adminID := range b.cfg.AdminIDs {
+			b.sendText(adminID, fmt.Sprintf("📩 تیکت پشتیبانی جدید #%d از کاربر %d:\n%s\n\nبرای پاسخ در تلگرام:\n/reply %d متن_پاسخ", tid, uid, text, tid))
+		}
+
 	case "admin_add_plan":
 		if !b.isAdmin(uid) {
 			b.clearSession(uid)
@@ -352,22 +502,23 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 			return
 		}
 		vol, err1 := strconv.Atoi(strings.TrimSpace(parts[3]))
-		months, err2 := strconv.Atoi(strings.TrimSpace(parts[4]))
+		days, err2 := strconv.Atoi(strings.TrimSpace(parts[4]))
 		price, err3 := strconv.ParseInt(strings.TrimSpace(parts[5]), 10, 64)
 		inboundID, err4 := strconv.Atoi(strings.TrimSpace(parts[6]))
 		protocol := strings.ToLower(strings.TrimSpace(parts[2]))
 		if err1 != nil || err2 != nil || err3 != nil || err4 != nil || !service.IsSupportedProtocol(protocol) {
-			b.sendText(uid, "مقادیر عددی یا پروتکل (vless/vmess/trojan/shadowsocks) معتبر نیست.")
+			b.sendText(uid, "مقادیر عددی یا پروتکل معتبر نیست.")
 			return
 		}
 		_, err := b.store.CreatePlan(ctx, store.Plan{
-			Code:      strings.TrimSpace(parts[0]),
-			Title:     strings.TrimSpace(parts[1]),
-			Protocol:  protocol,
-			VolumeGB:  vol,
-			Months:    months,
-			Price:     price,
-			InboundID: inboundID,
+			Code:         strings.TrimSpace(parts[0]),
+			Title:        strings.TrimSpace(parts[1]),
+			Protocol:     protocol,
+			VolumeGB:     vol,
+			DurationDays: days,
+			LimitIP:      2,
+			Price:        price,
+			InboundID:    inboundID,
 		})
 		b.clearSession(uid)
 		if err != nil {
@@ -405,47 +556,6 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 	}
 }
 
-func (b *Bot) showPlansForPurchase(ctx context.Context, uid int64) {
-	plans, err := b.store.ListPlans(ctx, true)
-	if err != nil || len(plans) == 0 {
-		b.sendText(uid, "در حال حاضر پلنی برای فروش ثبت نشده است.")
-		return
-	}
-	var rows [][]tgbotapi.InlineKeyboardButton
-	for _, p := range plans {
-		vol := "نامحدود"
-		if p.VolumeGB > 0 {
-			vol = fmt.Sprintf("%d GB", p.VolumeGB)
-		}
-		days := p.DurationDays
-		if days <= 0 {
-			days = p.Months * 30
-		}
-		label := fmt.Sprintf("%s | %s | %d روز | %d تومان", p.Title, vol, days, p.Price)
-		rows = append(rows, []tgbotapi.InlineKeyboardButton{
-			tgbotapi.NewInlineKeyboardButtonData(label, fmt.Sprintf("buy:plan:%d", p.ID)),
-		})
-	}
-	rows = append(rows, []tgbotapi.InlineKeyboardButton{
-		tgbotapi.NewInlineKeyboardButtonData("🔙 بازگشت", "menu:main"),
-	})
-	m := tgbotapi.NewMessage(uid, "پلن مورد نظر خود را انتخاب کنید:")
-	m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
-	_, _ = b.api.Send(m)
-}
-
-func (b *Bot) startPurchase(ctx context.Context, uid, planID int64) {
-	plan, err := b.store.GetPlan(ctx, planID)
-	if err != nil || !plan.Enabled {
-		b.sendText(uid, "پلن انتخاب‌شده در دسترس نیست.")
-		return
-	}
-	sess := b.getSession(uid)
-	sess.step = "await_username"
-	sess.planID = planID
-	b.sendText(uid, fmt.Sprintf("پلن انتخابی: %s\nلطفاً یک نام کاربری انگلیسی (بدون فاصله، ۳ تا ۳۲ کاراکتر) وارد کنید:", plan.Title))
-}
-
 func (b *Bot) effectiveConfig(ctx context.Context) (*config.Config, *oxapay.Client) {
 	copyCfg := *b.cfg
 	oxa := b.oxapay
@@ -471,13 +581,8 @@ func (b *Bot) effectiveConfig(ctx context.Context) (*config.Config, *oxapay.Clie
 	if v := strings.TrimSpace(m["xui_sub_url"]); v != "" {
 		copyCfg.XUISubURL = strings.TrimRight(v, "/")
 	}
-	if v, ok := m["dollar_rate_toman"]; ok && strings.TrimSpace(v) != "" {
-		if rate, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
-			copyCfg.DollarRateToman = rate
-		}
-	}
-	if v, ok := m["oxapay_merchant_api_key"]; ok && strings.TrimSpace(v) != "" {
-		copyCfg.OxaPayAPIKey = strings.TrimSpace(v)
+	if v := strings.TrimSpace(m["oxapay_merchant_api_key"]); v != "" {
+		copyCfg.OxaPayAPIKey = v
 	}
 	if v, ok := m["oxapay_sandbox"]; ok && v != "" {
 		copyCfg.OxaPaySandbox = v == "true" || v == "1"
@@ -491,25 +596,116 @@ func (b *Bot) effectiveConfig(ctx context.Context) (*config.Config, *oxapay.Clie
 	return &copyCfg, oxa
 }
 
-func (b *Bot) showPaymentOptions(ctx context.Context, uid, orderID, priceToman int64, priceUSD float64) {
-	_, oxa := b.effectiveConfig(ctx)
-	if oxa.Enabled() && priceUSD > 0 {
-		text := fmt.Sprintf(
-			"سفارش #%d ثبت شد.\nمبلغ کارت‌به‌کارت: %d تومان\nمبلغ درگاه رمزارزی (OxaPay): %.2f دلار\nروش پرداخت را انتخاب کنید:",
-			orderID, priceToman, priceUSD,
-		)
-		kb := tgbotapi.NewInlineKeyboardMarkup(
-			[]tgbotapi.InlineKeyboardButton{
-				tgbotapi.NewInlineKeyboardButtonData("💳 کارت‌به‌کارت", fmt.Sprintf("pay:card:%d", orderID)),
-				tgbotapi.NewInlineKeyboardButtonData("🪙 رمزارز (OxaPay)", fmt.Sprintf("pay:oxapay:%d", orderID)),
-			},
-		)
-		m := tgbotapi.NewMessage(uid, text)
-		m.ReplyMarkup = kb
-		_, _ = b.api.Send(m)
+func (b *Bot) showPlansForPurchase(ctx context.Context, uid int64) {
+	plans, _ := b.store.ListPlans(ctx, true)
+	dyns, _ := b.store.ListDynamicServices(ctx, true)
+	if len(plans) == 0 && len(dyns) == 0 {
+		b.sendText(uid, "در حال حاضر پلنی برای فروش ثبت نشده است.")
 		return
 	}
-	b.sendPaymentInstructions(ctx, uid, orderID, priceToman)
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, p := range plans {
+		vol := "نامحدود"
+		if p.VolumeGB > 0 {
+			vol = fmt.Sprintf("%d GB", p.VolumeGB)
+		}
+		days := p.DurationDays
+		if days <= 0 {
+			days = p.Months * 30
+		}
+		label := fmt.Sprintf("%s | %s | %d روز | %d تومان", p.Title, vol, days, p.Price)
+		rows = append(rows, []tgbotapi.InlineKeyboardButton{
+			tgbotapi.NewInlineKeyboardButtonData(label, fmt.Sprintf("buy:plan:%d", p.ID)),
+		})
+	}
+	for _, d := range dyns {
+		label := fmt.Sprintf("📊 %s (حجم دلخواه | هر گیگ %d تومان)", d.Title, d.PricePerGB)
+		rows = append(rows, []tgbotapi.InlineKeyboardButton{
+			tgbotapi.NewInlineKeyboardButtonData(label, fmt.Sprintf("buy:dyn:%d", d.ID)),
+		})
+	}
+	rows = append(rows, []tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("🔙 بازگشت", "menu:main"),
+	})
+	m := tgbotapi.NewMessage(uid, "پلن یا سرویس حجمی مورد نظر خود را انتخاب کنید:")
+	m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
+	_, _ = b.api.Send(m)
+}
+
+func (b *Bot) startPurchase(ctx context.Context, uid, planID int64) {
+	plan, err := b.store.GetPlan(ctx, planID)
+	if err != nil || !plan.Enabled {
+		b.sendText(uid, "پلن انتخاب‌شده در دسترس نیست.")
+		return
+	}
+	sess := b.getSession(uid)
+	sess.step = "await_username"
+	sess.planID = planID
+	sess.dynamicServiceID = 0
+	b.sendText(uid, fmt.Sprintf("پلن انتخابی: %s\nلطفاً یک نام کاربری انگلیسی (بدون فاصله، ۳ تا ۳۲ کاراکتر) وارد کنید:", plan.Title))
+}
+
+func (b *Bot) startDynamicPurchase(ctx context.Context, uid, dynID int64) {
+	ds, err := b.store.GetDynamicService(ctx, dynID)
+	if err != nil || !ds.Enabled {
+		b.sendText(uid, "سرویس انتخاب‌شده در دسترس نیست.")
+		return
+	}
+	sess := b.getSession(uid)
+	sess.step = "await_dyn_volume"
+	sess.dynamicServiceID = dynID
+	sess.planID = 0
+	b.sendText(uid, fmt.Sprintf("سرویس: %s (%d روزه)\nحجم مورد نظر خود را به گیگابایت (بین %d تا %d) وارد کنید:", ds.Title, ds.DurationDays, ds.MinGB, ds.MaxGB))
+}
+
+func (b *Bot) showPaymentOptions(ctx context.Context, uid, orderID, priceToman int64, priceUSD float64) {
+	cfg, oxa := b.effectiveConfig(ctx)
+	var rows [][]tgbotapi.InlineKeyboardButton
+	rows = append(rows, []tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("💳 کارت‌به‌کارت", fmt.Sprintf("pay:card:%d", orderID)),
+	})
+
+	if oxa.Enabled() && priceUSD > 0 {
+		rows[0] = append(rows[0], tgbotapi.NewInlineKeyboardButtonData("🪙 رمزارز (OxaPay)", fmt.Sprintf("pay:oxapay:%d", orderID)))
+	}
+
+	if cfg.WebPublicURL != "" {
+		var gwRow []tgbotapi.InlineKeyboardButton
+		if zp, err := b.store.GetGatewayConfig(ctx, "zarinpal"); err == nil && zp.Enabled && zp.MerchantID != "" {
+			gwRow = append(gwRow, tgbotapi.NewInlineKeyboardButtonData("🟢 درگاه زرین‌پال", fmt.Sprintf("pay:gw:zarinpal:%d", orderID)))
+		}
+		if zb, err := b.store.GetGatewayConfig(ctx, "zibal"); err == nil && zb.Enabled && (zb.MerchantID != "" || zb.Sandbox) {
+			gwRow = append(gwRow, tgbotapi.NewInlineKeyboardButtonData("🔵 درگاه زیبال", fmt.Sprintf("pay:gw:zibal:%d", orderID)))
+		}
+		if len(gwRow) > 0 {
+			rows = append(rows, gwRow)
+		}
+	}
+
+	var extraRow []tgbotapi.InlineKeyboardButton
+	if bal, _ := b.store.GetWalletBalance(ctx, uid); bal >= priceToman && priceToman > 0 {
+		extraRow = append(extraRow, tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("👛 پرداخت با کیف پول (%d ت)", bal), fmt.Sprintf("pay:wallet:%d", orderID)))
+	}
+	if starsEnabled, _ := b.store.GetSetting(ctx, "stars_enabled"); starsEnabled == "true" {
+		extraRow = append(extraRow, tgbotapi.NewInlineKeyboardButtonData("⭐ Telegram Stars", fmt.Sprintf("pay:stars:%d", orderID)))
+	}
+	if len(extraRow) > 0 {
+		rows = append(rows, extraRow)
+	}
+
+	rows = append(rows, []tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("🏷 اعمال کد تخفیف", fmt.Sprintf("pay:discount:%d", orderID)),
+	})
+
+	msgText := fmt.Sprintf("سفارش #%d ثبت شد.\nمبلغ تومانی: %d تومان", orderID, priceToman)
+	if priceUSD > 0 {
+		msgText += fmt.Sprintf("\nمبلغ دلاری (OxaPay): %.2f دلار", priceUSD)
+	}
+	msgText += "\nروش پرداخت را انتخاب کنید:"
+
+	m := tgbotapi.NewMessage(uid, msgText)
+	m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
+	_, _ = b.api.Send(m)
 }
 
 func (b *Bot) selectCardPayment(ctx context.Context, uid, orderID int64) {
@@ -522,6 +718,91 @@ func (b *Bot) selectCardPayment(ctx context.Context, uid, orderID int64) {
 	sess.orderID = orderID
 	sess.step = "await_receipt"
 	b.sendPaymentInstructions(ctx, uid, orderID, o.Price)
+}
+
+func (b *Bot) payWithWallet(ctx context.Context, uid, orderID int64) {
+	o, err := b.store.GetOrder(ctx, orderID)
+	if err != nil || o.TelegramID != uid || o.Status != "awaiting_receipt" {
+		b.sendText(uid, "سفارش قابل پرداخت نیست.")
+		return
+	}
+	if err := b.store.DebitWalletForOrder(ctx, uid, o.ID, o.Price); err != nil {
+		b.sendText(uid, "❌ "+err.Error())
+		return
+	}
+	b.clearSession(uid)
+	b.approveOrder(ctx, uid, o.ID)
+}
+
+func (b *Bot) startIranGatewayPayment(ctx context.Context, uid int64, provider string, orderID int64) {
+	cfg, _ := b.effectiveConfig(ctx)
+	if cfg.WebPublicURL == "" {
+		b.sendText(uid, "آدرس وب عمومی (WEB_PUBLIC_URL) تنظیم نشده است.")
+		return
+	}
+	o, err := b.store.GetOrder(ctx, orderID)
+	if err != nil || o.TelegramID != uid || o.Status != "awaiting_receipt" {
+		b.sendText(uid, "سفارش یافت نشد.")
+		return
+	}
+	gwCfg, err := b.store.GetGatewayConfig(ctx, provider)
+	if err != nil || !gwCfg.Enabled {
+		b.sendText(uid, "این درگاه در حال حاضر غیرفعال است.")
+		return
+	}
+
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	token := hex.EncodeToString(buf)
+	callbackURL := fmt.Sprintf("%s/payments/callback/%s?token=%s", cfg.WebPublicURL, provider, token)
+
+	res, err := gateways.CreatePayment(ctx, provider, gwCfg.MerchantID, gwCfg.Sandbox, o.Price, callbackURL, fmt.Sprintf("سفارش #%d - %s", o.ID, o.Username))
+	if err != nil {
+		b.sendText(uid, "خطا در اتصال به درگاه: "+err.Error())
+		return
+	}
+	_ = b.store.CreateGatewayPayment(ctx, o.ID, provider, token, res.Authority, o.Price)
+	b.clearSession(uid)
+	m := tgbotapi.NewMessage(uid, fmt.Sprintf("لینک پرداخت آنلاین سفارش #%d (%d تومان):\n%s\n\nپس از تکمیل پرداخت، سرویس شما به‌صورت خودکار ارسال می‌شود.", o.ID, o.Price, res.PaymentURL))
+	_, _ = b.api.Send(m)
+}
+
+func (b *Bot) startStarsPayment(ctx context.Context, uid, orderID int64) {
+	o, err := b.store.GetOrder(ctx, orderID)
+	if err != nil || o.TelegramID != uid || o.Status != "awaiting_receipt" {
+		b.sendText(uid, "سفارش یافت نشد.")
+		return
+	}
+	starsRateStr, _ := b.store.GetSetting(ctx, "stars_rate_toman")
+	starsRate, _ := strconv.ParseInt(starsRateStr, 10, 64)
+	if starsRate <= 0 {
+		starsRate = 2000
+	}
+	stars := int((o.Price + starsRate - 1) / starsRate)
+	if stars < 1 {
+		stars = 1
+	}
+	inv := tgbotapi.NewInvoice(
+		uid,
+		fmt.Sprintf("سفارش #%d (%s)", o.ID, o.Username),
+		fmt.Sprintf("سرویس VPN - %d روز", o.DurationDays),
+		fmt.Sprintf("order:%d", o.ID),
+		"",
+		"start",
+		"XTR",
+		[]tgbotapi.LabeledPrice{{Label: "VPN", Amount: stars}},
+	)
+	inv.SuggestedTipAmounts = []int{}
+	_, _ = b.api.Send(inv)
+}
+
+func (b *Bot) handleStarsSuccess(ctx context.Context, uid int64, payload string) {
+	if !strings.HasPrefix(payload, "order:") {
+		return
+	}
+	oid, _ := strconv.ParseInt(strings.TrimPrefix(payload, "order:"), 10, 64)
+	_ = b.store.SetOrderStatus(ctx, oid, "review")
+	b.approveOrder(ctx, uid, oid)
 }
 
 func (b *Bot) startOxaPayPayment(ctx context.Context, uid, orderID int64) {
@@ -602,8 +883,8 @@ func (b *Bot) notifyAdminsNewReceipt(ctx context.Context, orderID int64, fileID 
 		return
 	}
 	caption := fmt.Sprintf(
-		"🧾 رسید جدید برای سفارش #%d\nکاربر: %d\nنام کاربری: %s\nپروتکل: %s\nحجم: %d GB | مدت: %d ماه\nمبلغ: %d تومان",
-		o.ID, o.TelegramID, o.Username, strings.ToUpper(o.Protocol), o.VolumeGB, o.Months, o.Price,
+		"🧾 رسید جدید برای سفارش #%d\nکاربر: %d\nنام کاربری: %s\nپروتکل: %s\nحجم: %d GB | مدت: %d روز\nمبلغ: %d تومان",
+		o.ID, o.TelegramID, o.Username, strings.ToUpper(o.Protocol), o.VolumeGB, o.DurationDays, o.Price,
 	)
 	kb := tgbotapi.NewInlineKeyboardMarkup([]tgbotapi.InlineKeyboardButton{
 		tgbotapi.NewInlineKeyboardButtonData("✅ تأیید و ساخت", fmt.Sprintf("admin:approve:%d", o.ID)),
@@ -683,13 +964,24 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 	}
 	_ = b.store.SetOrderStatus(ctx, o.ID, "paid")
 
+	// Referral reward if configured
+	if rewStr, _ := b.store.GetSetting(ctx, "referral_reward_toman"); rewStr != "" {
+		if rew, err := strconv.ParseInt(rewStr, 10, 64); err == nil && rew > 0 {
+			if refID, _ := b.store.RewardReferrerIfEligible(ctx, o.TelegramID, rew); refID > 0 {
+				b.sendText(refID, fmt.Sprintf("🎉 پاداش دعوت: مبلغ %d تومان به کیف پول شما اضافه شد!", rew))
+			}
+		}
+	}
+
 	inb, err := b.panel.GetInbound(ctx, o.InboundID)
 	var connText string
 	if err == nil {
 		effCfg, _ := b.effectiveConfig(ctx)
 		connText, _ = service.RenderConnection(effCfg, o.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID)
 	}
-	b.sendText(adminID, fmt.Sprintf("✅ سفارش #%d تأیید و اکانت %s ساخته شد.", o.ID, created.Email))
+	if adminID != o.TelegramID {
+		b.sendText(adminID, fmt.Sprintf("✅ سفارش #%d تأیید و اکانت %s ساخته شد.", o.ID, created.Email))
+	}
 	b.sendText(o.TelegramID, "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n"+connText)
 }
 
@@ -855,6 +1147,32 @@ func (b *Bot) createRenewalOrder(ctx context.Context, uid, accountID, planID int
 	sess.orderID = oid
 	sess.step = "await_receipt"
 	b.showPaymentOptions(ctx, uid, oid, p.Price, p.PriceUSD)
+}
+
+func (b *Bot) showWalletAndReferral(ctx context.Context, uid int64) {
+	bal, _ := b.store.GetWalletBalance(ctx, uid)
+	botUser := b.api.Self.UserName
+	refLink := fmt.Sprintf("https://t.me/%s?start=ref_%d", botUser, uid)
+	rewStr, _ := b.store.GetSetting(ctx, "referral_reward_toman")
+	text := fmt.Sprintf("👛 موجودی کیف پول شما: %d تومان\n\n🔗 لینک دعوت اختصاصی شما:\n%s", bal, refLink)
+	if rewStr != "" && rewStr != "0" {
+		text += fmt.Sprintf("\n\nبا اولین خرید موفق هر دوست، %s تومان به کیف پول شما اضافه می‌شود.", rewStr)
+	}
+	b.sendText(uid, text)
+}
+
+func (b *Bot) sendCustomerPortalLink(ctx context.Context, uid int64) {
+	cfg, _ := b.effectiveConfig(ctx)
+	if cfg.WebPublicURL == "" {
+		b.sendText(uid, "آدرس وب‌پنل مشتری هنوز تنظیم نشده است.")
+		return
+	}
+	tok, err := b.store.CreatePortalToken(ctx, uid)
+	if err != nil {
+		b.sendText(uid, "خطا در ساخت لینک پورتال.")
+		return
+	}
+	b.sendText(uid, fmt.Sprintf("🌐 لینک اختصاصی پنل وب شما (اعتبار ۷ روز):\n%s/portal/%s", cfg.WebPublicURL, tok))
 }
 
 func (b *Bot) showAdminStats(ctx context.Context, uid int64) {

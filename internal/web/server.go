@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/amirh55/3xui-sales-bot/internal/config"
+	"github.com/amirh55/3xui-sales-bot/internal/security"
 	"github.com/amirh55/3xui-sales-bot/internal/service"
 	"github.com/amirh55/3xui-sales-bot/internal/store"
 	"github.com/amirh55/3xui-sales-bot/internal/xui"
@@ -75,18 +76,42 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/login", s.handleLogin)
 	mux.HandleFunc("/logout", s.requireAuth(s.handleLogout))
+	mux.HandleFunc("/payments/callback/", s.handleGatewayCallback)
+	mux.HandleFunc("/portal/", s.handleCustomerPortal)
+	mux.HandleFunc("/reseller/login", s.handleResellerLogin)
+	mux.HandleFunc("/reseller", s.handleResellerPortal)
+
 	mux.HandleFunc("/", s.requireAuth(s.handleDashboard))
-	mux.HandleFunc("/orders", s.requireAuth(s.handleOrders))
-	mux.HandleFunc("/orders/approve", s.requireAuth(s.handleOrderApprove))
-	mux.HandleFunc("/orders/reject", s.requireAuth(s.handleOrderReject))
-	mux.HandleFunc("/accounts", s.requireAuth(s.handleAccounts))
-	mux.HandleFunc("/accounts/delete", s.requireAuth(s.handleAccountDelete))
-	mux.HandleFunc("/plans", s.requireAuth(s.handlePlans))
-	mux.HandleFunc("/plans/create", s.requireAuth(s.handlePlanCreate))
-	mux.HandleFunc("/plans/toggle", s.requireAuth(s.handlePlanToggle))
-	mux.HandleFunc("/plans/delete", s.requireAuth(s.handlePlanDelete))
-	mux.HandleFunc("/users", s.requireAuth(s.handleUsers))
-	mux.HandleFunc("/settings", s.requireAuth(s.handleSettings))
+	mux.HandleFunc("/orders", s.requirePerm("orders", s.handleOrders))
+	mux.HandleFunc("/orders/approve", s.requirePerm("orders", s.handleOrderApprove))
+	mux.HandleFunc("/orders/reject", s.requirePerm("orders", s.handleOrderReject))
+	mux.HandleFunc("/reports/export.csv", s.requirePerm("orders", s.handleReportCSV))
+	mux.HandleFunc("/accounts", s.requirePerm("accounts", s.handleAccounts))
+	mux.HandleFunc("/accounts/delete", s.requirePerm("accounts", s.handleAccountDelete))
+	mux.HandleFunc("/plans", s.requirePerm("plans", s.handlePlans))
+	mux.HandleFunc("/plans/create", s.requirePerm("plans", s.handlePlanCreate))
+	mux.HandleFunc("/plans/toggle", s.requirePerm("plans", s.handlePlanToggle))
+	mux.HandleFunc("/plans/delete", s.requirePerm("plans", s.handlePlanDelete))
+	mux.HandleFunc("/dynamic/create", s.requirePerm("plans", s.handleDynamicCreate))
+	mux.HandleFunc("/dynamic/delete", s.requirePerm("plans", s.handleDynamicDelete))
+	mux.HandleFunc("/discounts", s.requirePerm("plans", s.handleDiscounts))
+	mux.HandleFunc("/discounts/create", s.requirePerm("plans", s.handleDiscountCreate))
+	mux.HandleFunc("/discounts/toggle", s.requirePerm("plans", s.handleDiscountToggle))
+	mux.HandleFunc("/discounts/delete", s.requirePerm("plans", s.handleDiscountDelete))
+	mux.HandleFunc("/resellers", s.requirePerm("resellers", s.handleResellersAdmin))
+	mux.HandleFunc("/resellers/create", s.requirePerm("resellers", s.handleResellerCreate))
+	mux.HandleFunc("/resellers/topup", s.requirePerm("resellers", s.handleResellerTopup))
+	mux.HandleFunc("/resellers/toggle", s.requirePerm("resellers", s.handleResellerToggle))
+	mux.HandleFunc("/support", s.requirePerm("support", s.handleSupport))
+	mux.HandleFunc("/support/reply", s.requirePerm("support", s.handleSupportReply))
+	mux.HandleFunc("/support/close", s.requirePerm("support", s.handleSupportClose))
+	mux.HandleFunc("/support/macro", s.requirePerm("support", s.handleMacroCreate))
+	mux.HandleFunc("/users", s.requirePerm("users", s.handleUsers))
+	mux.HandleFunc("/staff", s.requirePerm("staff", s.handleStaff))
+	mux.HandleFunc("/staff/create", s.requirePerm("staff", s.handleStaffCreate))
+	mux.HandleFunc("/staff/delete", s.requirePerm("staff", s.handleStaffDelete))
+	mux.HandleFunc("/backups/download", s.requirePerm("backups", s.handleBackupDownload))
+	mux.HandleFunc("/settings", s.requirePerm("settings", s.handleSettings))
 	return mux
 }
 
@@ -158,6 +183,30 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) requirePerm(perm string, next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		sess, _ := s.isAuthenticated(r)
+		parts := strings.SplitN(sess, "|", 2)
+		username := parts[0]
+		if username == s.cfg.WebAdminUser {
+			next(w, r)
+			return
+		}
+		st, err := s.store.GetStaffByUsername(r.Context(), username)
+		if err != nil || !st.Enabled {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		for _, p := range strings.Split(st.Permissions, ",") {
+			if strings.TrimSpace(p) == perm || strings.TrimSpace(p) == "*" {
+				next(w, r)
+				return
+			}
+		}
+		http.Error(w, "شما دسترسی به این بخش را ندارید.", http.StatusForbidden)
+	})
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	stats, _ := s.store.GetStats(r.Context())
 	w.Header().Set("Content-Type", "application/json")
@@ -179,7 +228,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		pass := r.FormValue("password")
 		uOK := subtle.ConstantTimeCompare([]byte(user), []byte(s.cfg.WebAdminUser)) == 1
 		pOK := subtle.ConstantTimeCompare([]byte(pass), []byte(s.cfg.WebAdminPassword)) == 1
-		if uOK && pOK {
+		staffOK := false
+		if !(uOK && pOK) {
+			if st, err := s.store.GetStaffByUsername(r.Context(), user); err == nil && st.Enabled {
+				staffOK = security.VerifyPassword(pass, st.PasswordHash)
+			}
+		}
+		if (uOK && pOK) || staffOK {
 			exp := time.Now().Add(24 * time.Hour).Unix()
 			val := fmt.Sprintf("%s|%d", user, exp)
 			http.SetCookie(w, &http.Cookie{
@@ -402,6 +457,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePlans(w http.ResponseWriter, r *http.Request) {
 	plans, _ := s.store.ListPlans(r.Context(), false)
+	dyns, _ := s.store.ListDynamicServices(r.Context(), false)
 	allInbounds, panelErr := s.fetchLiveInbounds(r.Context())
 	var supportedInbounds []xui.Inbound
 	for _, inb := range allInbounds {
@@ -411,6 +467,7 @@ func (s *Server) handlePlans(w http.ResponseWriter, r *http.Request) {
 	}
 	s.renderPage(w, r, "plans", map[string]any{
 		"Plans":    plans,
+		"Dynamics": dyns,
 		"Inbounds": supportedInbounds,
 		"PanelErr": panelErr,
 		"Flash":    r.URL.Query().Get("msg"),
@@ -527,15 +584,18 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		updates := map[string]string{
-			"card_number":          strings.TrimSpace(r.FormValue("card_number")),
-			"cardholder_name":      strings.TrimSpace(r.FormValue("cardholder_name")),
-			"card_bank_name":       strings.TrimSpace(r.FormValue("card_bank_name")),
-			"payment_instructions": strings.TrimSpace(r.FormValue("payment_instructions")),
-			"test_inbound_id":      strings.TrimSpace(r.FormValue("test_inbound_id")),
-			"vpn_public_host":      strings.TrimSpace(r.FormValue("vpn_public_host")),
-			"xui_sub_url":          strings.TrimRight(strings.TrimSpace(r.FormValue("xui_sub_url")), "/"),
-			"oxapay_sandbox":       boolFormStr(r.FormValue("oxapay_sandbox") == "on"),
-			"oxapay_fee_by_payer":  boolFormStr(r.FormValue("oxapay_fee_by_payer") == "on"),
+			"card_number":           strings.TrimSpace(r.FormValue("card_number")),
+			"cardholder_name":       strings.TrimSpace(r.FormValue("cardholder_name")),
+			"card_bank_name":        strings.TrimSpace(r.FormValue("card_bank_name")),
+			"payment_instructions":  strings.TrimSpace(r.FormValue("payment_instructions")),
+			"test_inbound_id":       strings.TrimSpace(r.FormValue("test_inbound_id")),
+			"vpn_public_host":       strings.TrimSpace(r.FormValue("vpn_public_host")),
+			"xui_sub_url":           strings.TrimRight(strings.TrimSpace(r.FormValue("xui_sub_url")), "/"),
+			"oxapay_sandbox":        boolFormStr(r.FormValue("oxapay_sandbox") == "on"),
+			"oxapay_fee_by_payer":   boolFormStr(r.FormValue("oxapay_fee_by_payer") == "on"),
+			"stars_enabled":         boolFormStr(r.FormValue("stars_enabled") == "on"),
+			"stars_rate_toman":      strings.TrimSpace(r.FormValue("stars_rate_toman")),
+			"referral_reward_toman": strings.TrimSpace(r.FormValue("referral_reward_toman")),
 		}
 		if key := strings.TrimSpace(r.FormValue("oxapay_merchant_api_key")); key != "" {
 			updates["oxapay_merchant_api_key"] = key
@@ -544,12 +604,30 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/settings?msg=خطا+در+ذخیره+تنظیمات", http.StatusSeeOther)
 			return
 		}
+		_ = s.store.SaveGatewayConfig(r.Context(), store.GatewayConfig{
+			Provider:   "zarinpal",
+			MerchantID: strings.TrimSpace(r.FormValue("zarinpal_merchant")),
+			Enabled:    r.FormValue("zarinpal_enabled") == "on",
+			Sandbox:    r.FormValue("zarinpal_sandbox") == "on",
+		})
+		_ = s.store.SaveGatewayConfig(r.Context(), store.GatewayConfig{
+			Provider:   "zibal",
+			MerchantID: strings.TrimSpace(r.FormValue("zibal_merchant")),
+			Enabled:    r.FormValue("zibal_enabled") == "on",
+			Sandbox:    r.FormValue("zibal_sandbox") == "on",
+		})
 		http.Redirect(w, r, "/settings?msg=تنظیمات+با+موفقیت+ذخیره+شد", http.StatusSeeOther)
 		return
 	}
 
 	eff := s.effectiveConfig(r.Context())
 	testInboundID, _ := s.store.GetSetting(r.Context(), "test_inbound_id")
+	starsEnabled, _ := s.store.GetSetting(r.Context(), "stars_enabled")
+	starsRate, _ := s.store.GetSetting(r.Context(), "stars_rate_toman")
+	refReward, _ := s.store.GetSetting(r.Context(), "referral_reward_toman")
+	zp, _ := s.store.GetGatewayConfig(r.Context(), "zarinpal")
+	zb, _ := s.store.GetGatewayConfig(r.Context(), "zibal")
+
 	allInbounds, panelErr := s.fetchLiveInbounds(r.Context())
 	var supportedInbounds []xui.Inbound
 	for _, inb := range allInbounds {
@@ -570,6 +648,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		"Cfg":           eff,
 		"OxaMask":       oxaMask,
 		"TestInboundID": testInboundID,
+		"StarsEnabled":  starsEnabled == "true",
+		"StarsRate":     starsRate,
+		"RefReward":     refReward,
+		"ZarinPal":      zp,
+		"Zibal":         zb,
 		"Inbounds":      supportedInbounds,
 		"PanelErr":      panelErr,
 		"Flash":         r.URL.Query().Get("msg"),
@@ -634,7 +717,11 @@ const templatesHTML = `
     <a href="/orders" class="{{if eq .Active "orders"}}active{{end}}">سفارش‌ها</a>
     <a href="/accounts" class="{{if eq .Active "accounts"}}active{{end}}">اکانت‌ها</a>
     <a href="/plans" class="{{if eq .Active "plans"}}active{{end}}">پلن‌ها</a>
+    <a href="/discounts" class="{{if eq .Active "discounts"}}active{{end}}">تخفیف‌ها</a>
+    <a href="/resellers" class="{{if eq .Active "resellers"}}active{{end}}">نمایندگان</a>
+    <a href="/support" class="{{if eq .Active "support"}}active{{end}}">پشتیبانی</a>
     <a href="/users" class="{{if eq .Active "users"}}active{{end}}">کاربران</a>
+    <a href="/staff" class="{{if eq .Active "staff"}}active{{end}}">کارمندان و بکاپ</a>
     <a href="/settings" class="{{if eq .Active "settings"}}active{{end}}">تنظیمات</a>
   </div>
   <form method="post" action="/logout" style="margin:0">
@@ -691,7 +778,10 @@ const templatesHTML = `
 
 {{define "orders"}}{{template "head" .}}
 {{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
-<h3>سفارش‌ها</h3>
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+  <h3 style="margin:0">سفارش‌ها</h3>
+  <a class="btn btn-sm" href="/reports/export.csv">📥 خروجی Excel / CSV</a>
+</div>
 <table>
   <thead><tr><th>#</th><th>کاربر</th><th>نام کاربری</th><th>پروتکل</th><th>حجم / مدت</th><th>مبلغ (تومان)</th><th>وضعیت</th><th>عملیات</th></tr></thead>
   <tbody>
@@ -841,6 +931,45 @@ const templatesHTML = `
   </tbody>
 </table>
 
+<div class="card" style="margin-top:24px">
+  <h3 style="margin:0 0 8px 0">افزودن سرویس حجم دلخواه (Dynamic Service)</h3>
+  <form method="post" action="/dynamic/create">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <div class="form-grid">
+      <div class="field"><label>عنوان سرویس</label><input name="title" required></div>
+      <div class="field"><label>قیمت هر گیگ (تومان)</label><input name="price_per_gb" type="number" min="1" value="5000" required></div>
+      <div class="field"><label>قیمت هر گیگ (دلار - اختیاری)</label><input name="price_usd_per_gb" type="number" min="0" step="0.01" value="0"></div>
+      <div class="field"><label>مدت اعتبار (روز)</label><input name="duration_days" type="number" min="1" value="30" required></div>
+      <div class="field"><label>حداقل حجم (GB)</label><input name="min_gb" type="number" min="1" value="5" required></div>
+      <div class="field"><label>حداکثر حجم (GB)</label><input name="max_gb" type="number" min="1" value="500" required></div>
+      <div class="field"><label>محدودیت کاربر (Limit IP)</label><input name="limit_ip" type="number" min="1" value="2" required></div>
+      <div class="field">
+        <label>Inbound پنل 3x-ui</label>
+        {{if .Inbounds}}
+        <select name="inbound_id">
+          {{range .Inbounds}}<option value="{{.ID}}">#{{.ID}} — {{.Remark}} ({{upper .Protocol}})</option>{{end}}
+        </select>
+        {{else}}<input name="inbound_id" type="number" value="3">{{end}}
+      </div>
+    </div>
+    <div style="margin-top:12px"><button class="btn" type="submit">افزودن سرویس حجمی</button></div>
+  </form>
+</div>
+{{if .Dynamics}}
+<table>
+  <thead><tr><th>عنوان</th><th>پروتکل</th><th>هر گیگ (تومان/دلار)</th><th>بازه حجم</th><th>مدت</th><th>Inbound</th><th>عملیات</th></tr></thead>
+  <tbody>
+  {{range .Dynamics}}
+    <tr>
+      <td>{{.Title}}</td><td>{{upper .Protocol}}</td><td>{{.PricePerGB}} / ${{.PriceUSDPerGB}}</td>
+      <td>{{.MinGB}} تا {{.MaxGB}} GB</td><td>{{.DurationDays}} روز</td><td>{{.InboundID}}</td>
+      <td><form method="post" action="/dynamic/delete" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-bad btn-sm" type="submit">حذف</button></form></td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{end}}
+
 <script>
 function filterInbounds(q) {
   q = (q || '').trim().toLowerCase();
@@ -942,7 +1071,231 @@ function toggleAllInbounds(checked) {
     </div>
   </div>
 
+  <div class="card">
+    <h3 style="margin-top:0">درگاه‌های پرداخت ریالی و Telegram Stars</h3>
+    <div class="form-grid">
+      <div class="field">
+        <label>کد مرچنت زرین‌پال (ZarinPal)</label>
+        <input name="zarinpal_merchant" value="{{.ZarinPal.MerchantID}}">
+        <label class="check-row"><input type="checkbox" name="zarinpal_enabled" {{if .ZarinPal.Enabled}}checked{{end}}> فعال‌سازی زرین‌پال</label>
+        <label class="check-row"><input type="checkbox" name="zarinpal_sandbox" {{if .ZarinPal.Sandbox}}checked{{end}}> Sandbox زرین‌پال</label>
+      </div>
+      <div class="field">
+        <label>کد مرچنت زیبال (Zibal)</label>
+        <input name="zibal_merchant" value="{{.Zibal.MerchantID}}">
+        <label class="check-row"><input type="checkbox" name="zibal_enabled" {{if .Zibal.Enabled}}checked{{end}}> فعال‌سازی زیبال</label>
+        <label class="check-row"><input type="checkbox" name="zibal_sandbox" {{if .Zibal.Sandbox}}checked{{end}}> Sandbox زیبال</label>
+      </div>
+      <div class="field">
+        <label>نرخ هر Telegram Star (تومان)</label>
+        <input name="stars_rate_toman" type="number" min="0" value="{{.StarsRate}}">
+        <label class="check-row"><input type="checkbox" name="stars_enabled" {{if .StarsEnabled}}checked{{end}}> فعال‌سازی پرداخت با Stars</label>
+      </div>
+      <div class="field">
+        <label>پاداش دعوت دوستان (تومان)</label>
+        <input name="referral_reward_toman" type="number" min="0" value="{{.RefReward}}">
+      </div>
+    </div>
+  </div>
+
   <button class="btn" type="submit">ذخیره تمام تنظیمات</button>
 </form>
 {{template "foot" .}}{{end}}
+
+{{define "discounts"}}{{template "head" .}}
+{{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
+<div class="card">
+  <h3 style="margin-top:0">ساخت کد تخفیف جدید</h3>
+  <form method="post" action="/discounts/create" class="form-grid">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <div class="field"><label>کد تخفیف</label><input name="code" required></div>
+    <div class="field"><label>درصد تخفیف (۱ تا ۹۵)</label><input name="percent" type="number" min="1" max="95" required></div>
+    <div class="field"><label>سقف استفاده (۰ = نامحدود)</label><input name="max_uses" type="number" min="0" value="0"></div>
+    <div class="field"><label>تاریخ انقضا (YYYY-MM-DD اختیاری)</label><input name="expires_at"></div>
+    <div style="align-self:end"><button class="btn" type="submit">ساخت کد تخفیف</button></div>
+  </form>
+</div>
+<table>
+  <thead><tr><th>کد</th><th>درصد</th><th>استفاده‌شده / سقف</th><th>انقضا</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+  <tbody>
+  {{range .Discounts}}
+    <tr>
+      <td><strong>{{.Code}}</strong></td><td>{{.Percent}}%</td><td>{{.UsedCount}} / {{.MaxUses}}</td><td>{{.ExpiresAt}}</td>
+      <td>{{if .Enabled}}<span class="badge badge-ok">فعال</span>{{else}}<span class="badge badge-bad">غیرفعال</span>{{end}}</td>
+      <td style="display:flex;gap:6px">
+        <form method="post" action="/discounts/toggle" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-warn btn-sm" type="submit">تغییر وضعیت</button></form>
+        <form method="post" action="/discounts/delete" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-bad btn-sm" type="submit">حذف</button></form>
+      </td>
+    </tr>
+  {{else}}<tr><td colspan="6" class="muted">کد تخفیفی وجود ندارد.</td></tr>{{end}}
+  </tbody>
+</table>
+{{template "foot" .}}{{end}}
+
+{{define "resellers"}}{{template "head" .}}
+{{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
+<div class="card">
+  <h3 style="margin-top:0">افزودن نماینده (همکار فروش)</h3>
+  <p class="muted">آدرس ورود نمایندگان: <a href="/reseller/login">/reseller/login</a></p>
+  <form method="post" action="/resellers/create" class="form-grid">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <div class="field"><label>عنوان نماینده</label><input name="title" required></div>
+    <div class="field"><label>نام کاربری ورود</label><input name="username" required></div>
+    <div class="field"><label>رمز عبور (حداقل ۸ کاراکتر)</label><input name="password" type="password" required></div>
+    <div class="field"><label>آیدی تلگرام (اختیاری)</label><input name="telegram_id" type="number" value="0"></div>
+    <div class="field"><label>درصد تخفیف همکار</label><input name="discount_percent" type="number" min="0" max="90" value="20"></div>
+    <div class="field"><label>شارژ اولیه کیف پول (تومان)</label><input name="wallet_balance" type="number" min="0" value="0"></div>
+    <div style="align-self:end"><button class="btn" type="submit">ایجاد نماینده</button></div>
+  </form>
+</div>
+<table>
+  <thead><tr><th>عنوان</th><th>نام کاربری</th><th>تخفیف</th><th>کیف پول (تومان)</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+  <tbody>
+  {{range .Resellers}}
+    <tr>
+      <td>{{.Title}}</td><td>{{.Username}}</td><td>{{.DiscountPercent}}%</td><td>{{.WalletBalance}}</td>
+      <td>{{if .Enabled}}<span class="badge badge-ok">فعال</span>{{else}}<span class="badge badge-bad">غیرفعال</span>{{end}}</td>
+      <td style="display:flex;gap:6px;flex-wrap:wrap">
+        <form method="post" action="/resellers/topup" style="margin:0;display:flex;gap:4px">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+          <input name="amount" type="number" style="width:110px" placeholder="مبلغ شارژ">
+          <button class="btn btn-ok btn-sm" type="submit">شارژ</button>
+        </form>
+        <form method="post" action="/resellers/toggle" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-warn btn-sm" type="submit">تغییر وضعیت</button></form>
+      </td>
+    </tr>
+  {{else}}<tr><td colspan="6" class="muted">نماینده‌ای ثبت نشده است.</td></tr>{{end}}
+  </tbody>
+</table>
+{{template "foot" .}}{{end}}
+
+{{define "support"}}{{template "head" .}}
+{{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
+{{if .Selected}}
+<div class="card">
+  <h3 style="margin-top:0">تیکت #{{.Selected.ID}} — کاربر {{.Selected.TelegramID}} ({{.Selected.Status}})</h3>
+  {{range .Messages}}
+    <div style="padding:8px 12px;margin-bottom:8px;border-radius:8px;background:{{if eq .SenderRole "admin"}}#0ea5e922{{else}}#0f172a{{end}}">
+      <div class="muted">{{.SenderRole}} • {{.CreatedAt}}</div>
+      <div>{{.Message}}</div>
+    </div>
+  {{end}}
+  <form method="post" action="/support/reply" style="margin-top:12px">
+    <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="id" value="{{.Selected.ID}}">
+    <div class="field"><label>پاسخ ادمین (ارسال مستقیم به تلگرام کاربر)</label><textarea name="message" rows="3" required></textarea></div>
+    <div style="margin-top:10px;display:flex;gap:8px">
+      <button class="btn" type="submit">ارسال پاسخ</button>
+    </div>
+  </form>
+</div>
+{{end}}
+<table>
+  <thead><tr><th>#</th><th>کاربر</th><th>موضوع</th><th>وضعیت</th><th>آخرین بروزرسانی</th><th>عملیات</th></tr></thead>
+  <tbody>
+  {{range .Tickets}}
+    <tr>
+      <td>{{.ID}}</td><td>{{.TelegramID}}</td><td>{{.Subject}}</td><td><span class="badge">{{.Status}}</span></td><td>{{.UpdatedAt}}</td>
+      <td style="display:flex;gap:6px">
+        <a class="btn btn-sm" href="/support?id={{.ID}}">مشاهده و پاسخ</a>
+        <form method="post" action="/support/close" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-bad btn-sm" type="submit">بستن</button></form>
+      </td>
+    </tr>
+  {{else}}<tr><td colspan="6" class="muted">تیکتی ثبت نشده است.</td></tr>{{end}}
+  </tbody>
+</table>
+{{template "foot" .}}{{end}}
+
+{{define "staff"}}{{template "head" .}}
+{{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
+<div class="card">
+  <h3 style="margin-top:0">پشتیبان‌گیری از دیتابیس</h3>
+  <p class="muted">بکاپ خودکار روزانه در مسیر backups ذخیره می‌شود. برای دریافت فایل بکاپ لحظه‌ای کلیک کنید:</p>
+  <a class="btn btn-ok" href="/backups/download">📥 دانلود بکاپ کامل SQLite</a>
+</div>
+<div class="card">
+  <h3 style="margin-top:0">افزودن کارمند / ادمین فرعی (RBAC)</h3>
+  <form method="post" action="/staff/create" class="form-grid">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <div class="field"><label>نام کاربری</label><input name="username" required></div>
+    <div class="field"><label>رمز عبور (حداقل ۸ کاراکتر)</label><input name="password" type="password" required></div>
+    <div class="field">
+      <label>دسترسی‌ها</label>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <label class="check-row"><input type="checkbox" name="perms" value="orders" checked> سفارش‌ها</label>
+        <label class="check-row"><input type="checkbox" name="perms" value="accounts" checked> اکانت‌ها</label>
+        <label class="check-row"><input type="checkbox" name="perms" value="support" checked> پشتیبانی</label>
+        <label class="check-row"><input type="checkbox" name="perms" value="plans"> پلن‌ها</label>
+        <label class="check-row"><input type="checkbox" name="perms" value="users"> کاربران</label>
+        <label class="check-row"><input type="checkbox" name="perms" value="resellers"> نمایندگان</label>
+        <label class="check-row"><input type="checkbox" name="perms" value="settings"> تنظیمات</label>
+      </div>
+    </div>
+    <div style="align-self:end"><button class="btn" type="submit">ایجاد کارمند</button></div>
+  </form>
+</div>
+<table>
+  <thead><tr><th>نام کاربری</th><th>دسترسی‌ها</th><th>تاریخ ایجاد</th><th>عملیات</th></tr></thead>
+  <tbody>
+  {{range .Staff}}
+    <tr>
+      <td>{{.Username}}</td><td>{{.Permissions}}</td><td>{{.CreatedAt}}</td>
+      <td><form method="post" action="/staff/delete" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-bad btn-sm" type="submit">حذف</button></form></td>
+    </tr>
+  {{else}}<tr><td colspan="4" class="muted">کارمندی ثبت نشده است.</td></tr>{{end}}
+  </tbody>
+</table>
+{{template "foot" .}}{{end}}
+
+{{define "customer_portal"}}<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>پورتال اشتراک‌های من</title>
+<style>body{margin:0;padding:24px;background:#0f172a;color:#e2e8f0;font-family:tahoma,sans-serif}.card{max-width:800px;margin:0 auto 16px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px}pre{white-space:pre-wrap;word-break:break-all;background:#0f172a;padding:10px;border-radius:8px;font-size:12px}</style>
+</head><body>
+<h2 style="text-align:center">اشتراک‌های فعال شما (کاربر {{.TelegramID}})</h2>
+{{range .Rows}}
+<div class="card">
+  <strong>{{upper .Account.Protocol}} — {{.Account.Username}}</strong>
+  <div>حجم: {{fmtVol .Account.VolumeGB}} | مصرف: {{.UsageGB}} | انقضا: {{fmtTime .Account.ExpiryMS}}</div>
+  {{if .Link}}<pre>{{.Link}}</pre>{{end}}
+</div>
+{{else}}<p style="text-align:center">هیچ اشتراکی یافت نشد.</p>{{end}}
+</body></html>{{end}}
+
+{{define "reseller_login"}}<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ورود همکاران فروش</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#e2e8f0;font-family:tahoma,sans-serif}.box{width:100%;max-width:380px;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:24px}input{width:100%;margin:6px 0 14px;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box}button{width:100%;padding:10px;border:0;border-radius:8px;background:#0284c7;color:#fff;cursor:pointer}</style>
+</head><body>
+<form class="box" method="post" action="/reseller/login">
+  <h3 style="margin-top:0">ورود به پنل نمایندگان</h3>
+  {{if .Error}}<div style="color:#ef4444;margin-bottom:10px">{{.Error}}</div>{{end}}
+  <label>نام کاربری</label><input name="username" required>
+  <label>رمز عبور</label><input name="password" type="password" required>
+  <button type="submit">ورود</button>
+</form></body></html>{{end}}
+
+{{define "reseller_portal"}}<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>پنل نماینده — {{.Reseller.Title}}</title>
+<style>body{margin:0;padding:24px;background:#0f172a;color:#e2e8f0;font-family:tahoma,sans-serif}.card{max-width:720px;margin:0 auto 16px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:18px}input,select{width:100%;margin:6px 0 12px;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box}button{padding:10px 16px;border:0;border-radius:8px;background:#0284c7;color:#fff;cursor:pointer}pre{white-space:pre-wrap;word-break:break-all;background:#0f172a;padding:10px;border-radius:8px}</style>
+</head><body>
+<div class="card">
+  <h3 style="margin-top:0">پنل همکار فروش: {{.Reseller.Title}}</h3>
+  <div>موجودی کیف پول: <strong>{{.Reseller.WalletBalance}} تومان</strong> | تخفیف همکار: <strong>{{.Reseller.DiscountPercent}}%</strong></div>
+</div>
+{{if .Flash}}<div class="card" style="border-color:#38bdf8">{{.Flash}}</div>{{end}}
+{{if .CreatedLink}}<div class="card"><pre>{{.CreatedLink}}</pre></div>{{end}}
+<div class="card">
+  <h4 style="margin-top:0">ساخت اکانت جدید</h4>
+  <form method="post" action="/reseller">
+    <label>انتخاب پلن</label>
+    <select name="plan_id">
+      {{range .Plans}}<option value="{{.ID}}">{{.Title}} — {{.Price}} تومان ({{.DurationDays}} روز)</option>{{end}}
+    </select>
+    <label>نام کاربری اکانت (انگلیسی)</label>
+    <input name="username" required>
+    <button type="submit">ساخت آنی اکانت</button>
+  </form>
+</div>
+</body></html>{{end}}
 `

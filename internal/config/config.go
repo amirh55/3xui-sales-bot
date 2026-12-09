@@ -43,6 +43,9 @@ type Config struct {
 	OxaPayFeeByPayer    bool
 	DollarRateToman     int64
 	WebListenAddr       string
+	WebPublicURL        string
+	BotUsername         string
+	BackupDir           string
 	WebAdminUser        string
 	WebAdminPassword    string
 	WebCookieSecure     bool
@@ -113,6 +116,13 @@ func Load() (*Config, error) {
 	}
 	webPass := strings.TrimSpace(os.Getenv("WEB_ADMIN_PASSWORD"))
 
+	webPublicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("WEB_PUBLIC_URL")), "/")
+	botUsername := strings.TrimPrefix(strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")), "@")
+	backupDir := strings.TrimSpace(os.Getenv("BACKUP_DIR"))
+	if backupDir == "" {
+		backupDir = "./data/backups"
+	}
+
 	return &Config{
 		BotToken:            token,
 		AdminIDs:            adminIDs,
@@ -133,6 +143,9 @@ func Load() (*Config, error) {
 		OxaPayFeeByPayer:    parseBool(os.Getenv("OXAPAY_FEE_BY_PAYER"), true),
 		DollarRateToman:     dollarRate,
 		WebListenAddr:       webAddr,
+		WebPublicURL:        webPublicURL,
+		BotUsername:         botUsername,
+		BackupDir:           backupDir,
 		WebAdminUser:        webUser,
 		WebAdminPassword:    webPass,
 		WebCookieSecure:     parseBool(os.Getenv("WEB_COOKIE_SECURE"), true),
