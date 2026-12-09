@@ -319,7 +319,7 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 		}
 		sess.orderID = oid
 		sess.step = "await_receipt"
-		b.showPaymentOptions(uid, oid, plan.Price, plan.PriceUSD)
+		b.showPaymentOptions(ctx, uid, oid, plan.Price, plan.PriceUSD)
 
 	case "await_receipt":
 		fileID := ""
@@ -446,11 +446,57 @@ func (b *Bot) startPurchase(ctx context.Context, uid, planID int64) {
 	b.sendText(uid, fmt.Sprintf("پلن انتخابی: %s\nلطفاً یک نام کاربری انگلیسی (بدون فاصله، ۳ تا ۳۲ کاراکتر) وارد کنید:", plan.Title))
 }
 
-func (b *Bot) showPaymentOptions(uid, orderID, priceToman int64, priceUSD float64) {
-	if b.oxapay.Enabled() && (priceUSD > 0 || b.cfg.DollarRateToman > 0) {
+func (b *Bot) effectiveConfig(ctx context.Context) (*config.Config, *oxapay.Client) {
+	copyCfg := *b.cfg
+	oxa := b.oxapay
+	m, err := b.store.GetAllSettings(ctx)
+	if err != nil {
+		return &copyCfg, oxa
+	}
+	if v := strings.TrimSpace(m["card_number"]); v != "" {
+		copyCfg.CardNumber = v
+	}
+	if v := strings.TrimSpace(m["cardholder_name"]); v != "" {
+		copyCfg.CardholderName = v
+	}
+	if v := strings.TrimSpace(m["card_bank_name"]); v != "" {
+		copyCfg.CardBankName = v
+	}
+	if v := strings.TrimSpace(m["payment_instructions"]); v != "" {
+		copyCfg.PaymentInstructions = v
+	}
+	if v := strings.TrimSpace(m["vpn_public_host"]); v != "" {
+		copyCfg.PublicHost = v
+	}
+	if v := strings.TrimSpace(m["xui_sub_url"]); v != "" {
+		copyCfg.XUISubURL = strings.TrimRight(v, "/")
+	}
+	if v, ok := m["dollar_rate_toman"]; ok && strings.TrimSpace(v) != "" {
+		if rate, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			copyCfg.DollarRateToman = rate
+		}
+	}
+	if v, ok := m["oxapay_merchant_api_key"]; ok && strings.TrimSpace(v) != "" {
+		copyCfg.OxaPayAPIKey = strings.TrimSpace(v)
+	}
+	if v, ok := m["oxapay_sandbox"]; ok && v != "" {
+		copyCfg.OxaPaySandbox = v == "true" || v == "1"
+	}
+	if v, ok := m["oxapay_fee_by_payer"]; ok && v != "" {
+		copyCfg.OxaPayFeeByPayer = v == "true" || v == "1"
+	}
+	if copyCfg.OxaPayAPIKey != "" {
+		oxa = oxapay.NewClient(copyCfg.OxaPayAPIKey, copyCfg.OxaPaySandbox, copyCfg.OxaPayFeeByPayer)
+	}
+	return &copyCfg, oxa
+}
+
+func (b *Bot) showPaymentOptions(ctx context.Context, uid, orderID, priceToman int64, priceUSD float64) {
+	cfg, oxa := b.effectiveConfig(ctx)
+	if oxa.Enabled() && (priceUSD > 0 || cfg.DollarRateToman > 0) {
 		usd := priceUSD
-		if usd <= 0 && b.cfg.DollarRateToman > 0 {
-			usd = float64(priceToman) / float64(b.cfg.DollarRateToman)
+		if usd <= 0 && cfg.DollarRateToman > 0 {
+			usd = float64(priceToman) / float64(cfg.DollarRateToman)
 		}
 		text := fmt.Sprintf(
 			"سفارش #%d ثبت شد.\nمبلغ: %d تومان (معادل %.2f دلار)\nروش پرداخت را انتخاب کنید:",
@@ -467,7 +513,7 @@ func (b *Bot) showPaymentOptions(uid, orderID, priceToman int64, priceUSD float6
 		_, _ = b.api.Send(m)
 		return
 	}
-	b.sendPaymentInstructions(uid, orderID, priceToman)
+	b.sendPaymentInstructions(ctx, uid, orderID, priceToman)
 }
 
 func (b *Bot) selectCardPayment(ctx context.Context, uid, orderID int64) {
@@ -479,24 +525,25 @@ func (b *Bot) selectCardPayment(ctx context.Context, uid, orderID int64) {
 	sess := b.getSession(uid)
 	sess.orderID = orderID
 	sess.step = "await_receipt"
-	b.sendPaymentInstructions(uid, orderID, o.Price)
+	b.sendPaymentInstructions(ctx, uid, orderID, o.Price)
 }
 
 func (b *Bot) startOxaPayPayment(ctx context.Context, uid, orderID int64) {
+	cfg, oxa := b.effectiveConfig(ctx)
 	o, err := b.store.GetOrder(ctx, orderID)
 	if err != nil || o.TelegramID != uid {
 		b.sendText(uid, "سفارش یافت نشد.")
 		return
 	}
 	usd := o.PriceUSD
-	if usd <= 0 && b.cfg.DollarRateToman > 0 {
-		usd = float64(o.Price) / float64(b.cfg.DollarRateToman)
+	if usd <= 0 && cfg.DollarRateToman > 0 {
+		usd = float64(o.Price) / float64(cfg.DollarRateToman)
 	}
 	if usd <= 0 {
 		b.sendText(uid, "مبلغ دلاری برای این سفارش تنظیم نشده است.")
 		return
 	}
-	inv, err := b.oxapay.CreateInvoice(ctx, usd, fmt.Sprintf("order-%d", o.ID), fmt.Sprintf("VPN %s", o.Username))
+	inv, err := oxa.CreateInvoice(ctx, usd, fmt.Sprintf("order-%d", o.ID), fmt.Sprintf("VPN %s", o.Username))
 	if err != nil {
 		b.sendText(uid, "خطا در ایجاد فاکتور OxaPay: "+err.Error())
 		return
@@ -511,6 +558,7 @@ func (b *Bot) startOxaPayPayment(ctx context.Context, uid, orderID int64) {
 }
 
 func (b *Bot) checkOxaPayPayment(ctx context.Context, uid, orderID int64) {
+	_, oxa := b.effectiveConfig(ctx)
 	o, err := b.store.GetOrder(ctx, orderID)
 	if err != nil || o.TelegramID != uid {
 		b.sendText(uid, "سفارش یافت نشد.")
@@ -524,7 +572,7 @@ func (b *Bot) checkOxaPayPayment(ctx context.Context, uid, orderID int64) {
 		b.sendText(uid, "فاکتور OxaPay برای این سفارش ثبت نشده است.")
 		return
 	}
-	status, err := b.oxapay.Inquiry(ctx, o.OxaPayTrackID)
+	status, err := oxa.Inquiry(ctx, o.OxaPayTrackID)
 	if err != nil {
 		b.sendText(uid, "خطا در استعلام پرداخت: "+err.Error())
 		return
@@ -537,19 +585,20 @@ func (b *Bot) checkOxaPayPayment(ctx context.Context, uid, orderID int64) {
 	b.approveOrder(ctx, uid, o.ID)
 }
 
-func (b *Bot) sendPaymentInstructions(uid, orderID, price int64) {
-	card := b.cfg.CardNumber
+func (b *Bot) sendPaymentInstructions(ctx context.Context, uid, orderID, price int64) {
+	cfg, _ := b.effectiveConfig(ctx)
+	card := cfg.CardNumber
 	if card == "" {
 		card = "تنظیم نشده (با پشتیبانی هماهنگ کنید)"
 	}
-	bank := b.cfg.CardBankName
+	bank := cfg.CardBankName
 	if bank != "" {
 		bank = " (" + bank + ")"
 	}
-	holder := b.cfg.CardholderName
+	holder := cfg.CardholderName
 	text := fmt.Sprintf(
 		"سفارش #%d ثبت شد.\nمبلغ قابل پرداخت: %d تومان\nشماره کارت%s: %s\nبه نام: %s\n\n%s",
-		orderID, price, bank, card, holder, b.cfg.PaymentInstructions,
+		orderID, price, bank, card, holder, cfg.PaymentInstructions,
 	)
 	b.sendText(uid, text)
 }
@@ -644,7 +693,8 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 	inb, err := b.panel.GetInbound(ctx, o.InboundID)
 	var connText string
 	if err == nil {
-		connText, _ = service.RenderConnection(b.cfg, o.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID)
+		effCfg, _ := b.effectiveConfig(ctx)
+		connText, _ = service.RenderConnection(effCfg, o.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID)
 	}
 	b.sendText(adminID, fmt.Sprintf("✅ سفارش #%d تأیید و اکانت %s ساخته شد.", o.ID, created.Email))
 	b.sendText(o.TelegramID, "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n"+connText)
@@ -701,7 +751,8 @@ func (b *Bot) handleTrial(ctx context.Context, uid int64) {
 		VolumeGB:      1,
 		ExpiryMS:      created.ExpiryMS,
 	})
-	connText, _ := service.RenderConnection(b.cfg, inb.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID)
+	effCfg, _ := b.effectiveConfig(ctx)
+	connText, _ := service.RenderConnection(effCfg, inb.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID)
 	b.sendText(uid, "🎁 اکانت تست ۲۴ ساعته (۱ گیگابایت) شما آماده است:\n\n"+connText)
 }
 
@@ -752,7 +803,8 @@ func (b *Bot) sendAccountConfig(ctx context.Context, uid, accountID int64) {
 		b.sendText(uid, "خطا در دریافت اطلاعات از پنل 3x-ui: "+err.Error())
 		return
 	}
-	text, err := service.RenderConnection(b.cfg, a.Protocol, inb, a.Username, a.Credential, a.PanelIdentity, a.SubID)
+	effCfg, _ := b.effectiveConfig(ctx)
+	text, err := service.RenderConnection(effCfg, a.Protocol, inb, a.Username, a.Credential, a.PanelIdentity, a.SubID)
 	if err != nil {
 		b.sendText(uid, "خطا در ساخت لینک اتصال: "+err.Error())
 		return
@@ -809,7 +861,7 @@ func (b *Bot) createRenewalOrder(ctx context.Context, uid, accountID, planID int
 	sess := b.getSession(uid)
 	sess.orderID = oid
 	sess.step = "await_receipt"
-	b.showPaymentOptions(uid, oid, p.Price, p.PriceUSD)
+	b.showPaymentOptions(ctx, uid, oid, p.Price, p.PriceUSD)
 }
 
 func (b *Bot) showAdminStats(ctx context.Context, uid int64) {

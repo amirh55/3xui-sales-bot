@@ -62,4 +62,13 @@ func TestWebAdminAuthAndDashboard(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "3x-ui Sales Panel") {
 		t.Fatalf("expected 200 dashboard, got %d", rec.Code)
 	}
+
+	// Authenticated /settings renders settings form
+	req = httptest.NewRequest(http.MethodGet, "/settings", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "تنظیمات پرداخت کارت‌به‌کارت") {
+		t.Fatalf("expected 200 settings page, got %d", rec.Code)
+	}
 }

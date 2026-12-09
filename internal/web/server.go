@@ -86,6 +86,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/plans/toggle", s.requireAuth(s.handlePlanToggle))
 	mux.HandleFunc("/plans/delete", s.requireAuth(s.handlePlanDelete))
 	mux.HandleFunc("/users", s.requireAuth(s.handleUsers))
+	mux.HandleFunc("/settings", s.requireAuth(s.handleSettings))
 	return mux
 }
 
@@ -218,24 +219,67 @@ func (s *Server) renderPage(w http.ResponseWriter, r *http.Request, name string,
 	_ = s.tpl.ExecuteTemplate(w, name, data)
 }
 
+func (s *Server) fetchLiveInbounds(ctx context.Context) ([]xui.Inbound, string) {
+	if s.panel == nil {
+		return nil, ""
+	}
+	qctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	list, err := s.panel.ListInbounds(qctx)
+	if err != nil {
+		return nil, err.Error()
+	}
+	return list, ""
+}
+
+func (s *Server) effectiveConfig(ctx context.Context) *config.Config {
+	copyCfg := *s.cfg
+	m, err := s.store.GetAllSettings(ctx)
+	if err != nil {
+		return &copyCfg
+	}
+	if v := strings.TrimSpace(m["card_number"]); v != "" {
+		copyCfg.CardNumber = v
+	}
+	if v := strings.TrimSpace(m["cardholder_name"]); v != "" {
+		copyCfg.CardholderName = v
+	}
+	if v := strings.TrimSpace(m["card_bank_name"]); v != "" {
+		copyCfg.CardBankName = v
+	}
+	if v := strings.TrimSpace(m["payment_instructions"]); v != "" {
+		copyCfg.PaymentInstructions = v
+	}
+	if v := strings.TrimSpace(m["vpn_public_host"]); v != "" {
+		copyCfg.PublicHost = v
+	}
+	if v := strings.TrimSpace(m["xui_sub_url"]); v != "" {
+		copyCfg.XUISubURL = strings.TrimRight(v, "/")
+	}
+	if v, ok := m["dollar_rate_toman"]; ok && strings.TrimSpace(v) != "" {
+		if rate, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			copyCfg.DollarRateToman = rate
+		}
+	}
+	if v := strings.TrimSpace(m["oxapay_merchant_api_key"]); v != "" {
+		copyCfg.OxaPayAPIKey = v
+	}
+	if v, ok := m["oxapay_sandbox"]; ok && v != "" {
+		copyCfg.OxaPaySandbox = v == "true" || v == "1"
+	}
+	if v, ok := m["oxapay_fee_by_payer"]; ok && v != "" {
+		copyCfg.OxaPayFeeByPayer = v == "true" || v == "1"
+	}
+	return &copyCfg
+}
+
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
 	stats, _ := s.store.GetStats(r.Context())
-	var inbounds []xui.Inbound
-	var panelErr string
-	if s.panel != nil {
-		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-		defer cancel()
-		list, err := s.panel.ListInbounds(ctx)
-		if err != nil {
-			panelErr = err.Error()
-		} else {
-			inbounds = list
-		}
-	}
+	inbounds, panelErr := s.fetchLiveInbounds(r.Context())
 	s.renderPage(w, r, "dashboard", map[string]any{
 		"Stats":    stats,
 		"Inbounds": inbounds,
@@ -309,7 +353,8 @@ func (s *Server) handleOrderApprove(w http.ResponseWriter, r *http.Request) {
 
 	if s.notifier != nil {
 		if inb, err := s.panel.GetInbound(r.Context(), o.InboundID); err == nil {
-			if txt, err := service.RenderConnection(s.cfg, o.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID); err == nil {
+			effCfg := s.effectiveConfig(r.Context())
+			if txt, err := service.RenderConnection(effCfg, o.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID); err == nil {
 				s.notifier.NotifyUser(o.TelegramID, "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n"+txt)
 			}
 		}
@@ -357,9 +402,18 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePlans(w http.ResponseWriter, r *http.Request) {
 	plans, _ := s.store.ListPlans(r.Context(), false)
+	allInbounds, panelErr := s.fetchLiveInbounds(r.Context())
+	var supportedInbounds []xui.Inbound
+	for _, inb := range allInbounds {
+		if service.IsSupportedProtocol(inb.Protocol) {
+			supportedInbounds = append(supportedInbounds, inb)
+		}
+	}
 	s.renderPage(w, r, "plans", map[string]any{
-		"Plans": plans,
-		"Flash": r.URL.Query().Get("msg"),
+		"Plans":    plans,
+		"Inbounds": supportedInbounds,
+		"PanelErr": panelErr,
+		"Flash":    r.URL.Query().Get("msg"),
 	})
 }
 
@@ -373,28 +427,78 @@ func (s *Server) handlePlanCreate(w http.ResponseWriter, r *http.Request) {
 	limitIP, _ := strconv.Atoi(r.FormValue("limit_ip"))
 	price, _ := strconv.ParseInt(r.FormValue("price"), 10, 64)
 	priceUSD, _ := strconv.ParseFloat(r.FormValue("price_usd"), 64)
-	inboundID, _ := strconv.Atoi(r.FormValue("inbound_id"))
-	protocol := strings.ToLower(strings.TrimSpace(r.FormValue("protocol")))
-	if !service.IsSupportedProtocol(protocol) || inboundID <= 0 {
-		http.Redirect(w, r, "/plans?msg=پروتکل+یا+شناسه+Inbound+نامعتبر+است", http.StatusSeeOther)
+	baseTitle := strings.TrimSpace(r.FormValue("title"))
+	baseCode := strings.TrimSpace(r.FormValue("code"))
+
+	if baseTitle == "" {
+		http.Redirect(w, r, "/plans?msg=عنوان+پلن+الزامی+است", http.StatusSeeOther)
 		return
 	}
-	_, err := s.store.CreatePlan(r.Context(), store.Plan{
-		Code:         strings.TrimSpace(r.FormValue("code")),
-		Title:        strings.TrimSpace(r.FormValue("title")),
-		Protocol:     protocol,
-		VolumeGB:     vol,
-		DurationDays: days,
-		LimitIP:      limitIP,
-		Price:        price,
-		PriceUSD:     priceUSD,
-		InboundID:    inboundID,
-	})
-	if err != nil {
-		http.Redirect(w, r, "/plans?msg=خطا+در+ثبت+پلن", http.StatusSeeOther)
+
+	rawIDs := r.Form["inbound_ids"]
+	var inboundIDs []int
+	for _, raw := range rawIDs {
+		if id, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && id > 0 {
+			inboundIDs = append(inboundIDs, id)
+		}
+	}
+	if len(inboundIDs) == 0 {
+		if fallbackID, err := strconv.Atoi(strings.TrimSpace(r.FormValue("inbound_id"))); err == nil && fallbackID > 0 {
+			inboundIDs = append(inboundIDs, fallbackID)
+		}
+	}
+	if len(inboundIDs) == 0 {
+		http.Redirect(w, r, "/plans?msg=حداقل+یک+Inbound+انتخاب+کنید", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/plans?msg=پلن+جدید+اضافه+شد", http.StatusSeeOther)
+
+	liveMap := make(map[int]xui.Inbound)
+	liveList, _ := s.fetchLiveInbounds(r.Context())
+	for _, inb := range liveList {
+		liveMap[inb.ID] = inb
+	}
+
+	createdCount := 0
+	for _, iid := range inboundIDs {
+		inb, ok := liveMap[iid]
+		protocol := strings.ToLower(strings.TrimSpace(inb.Protocol))
+		if !ok || !service.IsSupportedProtocol(protocol) {
+			continue
+		}
+
+		title := baseTitle
+		if len(inboundIDs) > 1 && strings.TrimSpace(inb.Remark) != "" {
+			title = fmt.Sprintf("%s (%s)", baseTitle, inb.Remark)
+		}
+
+		code := baseCode
+		if code == "" {
+			code = fmt.Sprintf("plan-%d-inb%d", time.Now().Unix()%100000, iid)
+		} else if len(inboundIDs) > 1 {
+			code = fmt.Sprintf("%s-inb%d", baseCode, iid)
+		}
+
+		if _, err := s.store.CreatePlan(r.Context(), store.Plan{
+			Code:         code,
+			Title:        title,
+			Protocol:     protocol,
+			VolumeGB:     vol,
+			DurationDays: days,
+			LimitIP:      limitIP,
+			Price:        price,
+			PriceUSD:     priceUSD,
+			InboundID:    iid,
+		}); err == nil {
+			createdCount++
+		}
+	}
+
+	if createdCount == 0 {
+		http.Redirect(w, r, "/plans?msg=خطا+در+ثبت+پلن+برای+Inboundهای+انتخابی", http.StatusSeeOther)
+		return
+	}
+	msg := fmt.Sprintf("%d+پلن+جدید+با+موفقیت+ثبت+شد", createdCount)
+	http.Redirect(w, r, "/plans?msg="+msg, http.StatusSeeOther)
 }
 
 func (s *Server) handlePlanToggle(w http.ResponseWriter, r *http.Request) {
@@ -420,6 +524,66 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		updates := map[string]string{
+			"card_number":          strings.TrimSpace(r.FormValue("card_number")),
+			"cardholder_name":      strings.TrimSpace(r.FormValue("cardholder_name")),
+			"card_bank_name":       strings.TrimSpace(r.FormValue("card_bank_name")),
+			"payment_instructions": strings.TrimSpace(r.FormValue("payment_instructions")),
+			"dollar_rate_toman":    strings.TrimSpace(r.FormValue("dollar_rate_toman")),
+			"test_inbound_id":      strings.TrimSpace(r.FormValue("test_inbound_id")),
+			"vpn_public_host":      strings.TrimSpace(r.FormValue("vpn_public_host")),
+			"xui_sub_url":          strings.TrimRight(strings.TrimSpace(r.FormValue("xui_sub_url")), "/"),
+			"oxapay_sandbox":       boolFormStr(r.FormValue("oxapay_sandbox") == "on"),
+			"oxapay_fee_by_payer":  boolFormStr(r.FormValue("oxapay_fee_by_payer") == "on"),
+		}
+		if key := strings.TrimSpace(r.FormValue("oxapay_merchant_api_key")); key != "" {
+			updates["oxapay_merchant_api_key"] = key
+		}
+		if err := s.store.SetSettingsBulk(r.Context(), updates); err != nil {
+			http.Redirect(w, r, "/settings?msg=خطا+در+ذخیره+تنظیمات", http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/settings?msg=تنظیمات+با+موفقیت+ذخیره+شد", http.StatusSeeOther)
+		return
+	}
+
+	eff := s.effectiveConfig(r.Context())
+	testInboundID, _ := s.store.GetSetting(r.Context(), "test_inbound_id")
+	allInbounds, panelErr := s.fetchLiveInbounds(r.Context())
+	var supportedInbounds []xui.Inbound
+	for _, inb := range allInbounds {
+		if service.IsSupportedProtocol(inb.Protocol) {
+			supportedInbounds = append(supportedInbounds, inb)
+		}
+	}
+	oxaMask := ""
+	if eff.OxaPayAPIKey != "" {
+		if len(eff.OxaPayAPIKey) > 6 {
+			oxaMask = eff.OxaPayAPIKey[:4] + "••••" + eff.OxaPayAPIKey[len(eff.OxaPayAPIKey)-2:]
+		} else {
+			oxaMask = "تنظیم شده"
+		}
+	}
+
+	s.renderPage(w, r, "settings", map[string]any{
+		"Cfg":           eff,
+		"OxaMask":       oxaMask,
+		"TestInboundID": testInboundID,
+		"Inbounds":      supportedInbounds,
+		"PanelErr":      panelErr,
+		"Flash":         r.URL.Query().Get("msg"),
+	})
+}
+
+func boolFormStr(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+
 const templatesHTML = `
 {{define "head"}}<!doctype html>
 <html lang="fa" dir="rtl">
@@ -438,20 +602,29 @@ const templatesHTML = `
   .nav-links a.active,.nav-links a:hover{background:#0ea5e922;color:var(--accent)}
   .wrap{max-width:1200px;margin:24px auto;padding:0 16px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:24px}
-  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:18px;margin-bottom:18px}
   .stat-val{font-size:24px;font-weight:700;color:var(--accent);margin-top:6px}
-  .muted{color:var(--muted);font-size:13px}
+  .muted{color:var(--muted);font-size:12px}
   table{width:100%;border-collapse:collapse;background:var(--card);border-radius:12px;overflow:hidden;border:1px solid var(--border)}
   th,td{padding:10px 12px;border-bottom:1px solid var(--border);text-align:right;font-size:13px}
   th{background:#0f172a88;color:var(--muted)}
-  .btn{border:0;border-radius:8px;padding:6px 12px;cursor:pointer;font-family:inherit;font-size:13px;color:#fff;background:#0284c7}
-  .btn-ok{background:var(--ok)} .btn-bad{background:var(--bad)} .btn-warn{background:var(--warn)}
-  input,select{background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:8px;font-family:inherit;font-size:13px}
+  .btn{border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font-family:inherit;font-size:13px;color:#fff;background:#0284c7}
+  .btn-sm{padding:5px 10px;font-size:12px}
+  .btn-ok{background:var(--ok)} .btn-bad{background:var(--bad)} .btn-warn{background:var(--warn)} .btn-ghost{background:#334155}
+  input,select,textarea{width:100%;background:#0f172a;border:1px solid var(--border);color:var(--text);padding:9px 10px;border-radius:8px;font-family:inherit;font-size:13px}
+  .field{display:flex;flex-direction:column;gap:5px}
+  .field label{font-size:12px;color:#cbd5e1;font-weight:600}
   .flash{background:#0ea5e922;border:1px solid var(--accent);padding:10px 14px;border-radius:10px;margin-bottom:16px}
   .err{background:#ef444422;border:1px solid var(--bad);padding:10px 14px;border-radius:10px;margin-bottom:16px}
-  .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-top:12px}
+  .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-top:12px}
   .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#334155}
   .badge-ok{background:#22c55e22;color:var(--ok)} .badge-bad{background:#ef444422;color:var(--bad)} .badge-warn{background:#f59e0b22;color:var(--warn)}
+  .inbound-picker{border:1px solid var(--border);border-radius:10px;background:#0f172a;padding:12px;margin-top:14px}
+  .inbound-list{max-height:220px;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;margin-top:10px}
+  .inbound-item{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);cursor:pointer;font-size:13px}
+  .inbound-item input[type=checkbox]{width:auto;margin:0;accent-color:var(--accent)}
+  .check-row{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px}
+  .check-row input[type=checkbox]{width:auto;margin:0;accent-color:var(--accent)}
 </style>
 </head>
 <body>
@@ -463,10 +636,11 @@ const templatesHTML = `
     <a href="/accounts" class="{{if eq .Active "accounts"}}active{{end}}">اکانت‌ها</a>
     <a href="/plans" class="{{if eq .Active "plans"}}active{{end}}">پلن‌ها</a>
     <a href="/users" class="{{if eq .Active "users"}}active{{end}}">کاربران</a>
+    <a href="/settings" class="{{if eq .Active "settings"}}active{{end}}">تنظیمات</a>
   </div>
   <form method="post" action="/logout" style="margin:0">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <button class="btn btn-bad" type="submit">خروج</button>
+    <button class="btn btn-bad btn-sm" type="submit">خروج</button>
   </form>
 </nav>
 <div class="wrap">
@@ -480,7 +654,8 @@ const templatesHTML = `
 <style>
   body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#e2e8f0;font-family:tahoma,sans-serif}
   .box{width:100%;max-width:380px;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:24px}
-  input{width:100%;margin:8px 0 14px;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box}
+  label{display:block;font-size:13px;color:#cbd5e1;margin-bottom:4px}
+  input{width:100%;margin:0 0 14px;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box}
   button{width:100%;padding:10px;border:0;border-radius:8px;background:#0284c7;color:#fff;font-size:15px;cursor:pointer}
   .err{background:#ef444422;border:1px solid #ef4444;padding:8px 12px;border-radius:8px;margin-bottom:12px;font-size:13px}
 </style></head><body>
@@ -530,11 +705,11 @@ const templatesHTML = `
         {{if or (eq .Status "review") (eq .Status "awaiting_receipt")}}
         <form method="post" action="/orders/approve" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-          <button class="btn btn-ok" type="submit">تأیید و ساخت</button>
+          <button class="btn btn-ok btn-sm" type="submit">تأیید و ساخت</button>
         </form>
         <form method="post" action="/orders/reject" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-          <button class="btn btn-bad" type="submit">رد</button>
+          <button class="btn btn-bad btn-sm" type="submit">رد</button>
         </form>
         {{end}}
       </td>
@@ -557,7 +732,7 @@ const templatesHTML = `
       <td>
         <form method="post" action="/accounts/delete" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-          <button class="btn btn-bad" type="submit">حذف</button>
+          <button class="btn btn-bad btn-sm" type="submit">حذف</button>
         </form>
       </td>
     </tr>
@@ -568,22 +743,81 @@ const templatesHTML = `
 
 {{define "plans"}}{{template "head" .}}
 {{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
-<div class="card" style="margin-bottom:20px">
-  <h4 style="margin:0">افزودن پلن جدید</h4>
-  <form method="post" action="/plans/create" class="form-grid">
+{{if .PanelErr}}<div class="err">خطا در دریافت Inboundهای 3x-ui: {{.PanelErr}}</div>{{end}}
+<div class="card">
+  <h3 style="margin:0 0 8px 0">افزودن پلن جدید</h3>
+  <p class="muted" style="margin:0 0 12px 0">پروتکل هر پلن به‌صورت خودکار از Inboundهای انتخاب‌شده در پنل 3x-ui خوانده می‌شود.</p>
+  <form method="post" action="/plans/create">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <input name="code" placeholder="کد پلن (مثلاً plan-4)" required>
-    <input name="title" placeholder="عنوان پلن" required>
-    <select name="protocol"><option value="vless">VLESS</option><option value="vmess">VMess</option><option value="trojan">Trojan</option><option value="shadowsocks">Shadowsocks</option></select>
-    <input name="volume_gb" type="number" value="0" placeholder="حجم GB (0=نامحدود)" required>
-    <input name="duration_days" type="number" value="30" placeholder="مدت (روز)" required>
-    <input name="limit_ip" type="number" value="2" placeholder="تعداد کاربر (IP)" required>
-    <input name="price" type="number" placeholder="قیمت (تومان)" required>
-    <input name="price_usd" type="number" step="0.01" value="0" placeholder="قیمت (دلار)">
-    <input name="inbound_id" type="number" value="3" placeholder="Inbound ID" required>
-    <button class="btn" type="submit">افزودن پلن</button>
+    <div class="form-grid">
+      <div class="field">
+        <label for="f_title">عنوان پلن (نمایش به مشتری)</label>
+        <input id="f_title" name="title" required>
+      </div>
+      <div class="field">
+        <label for="f_code">کد یکتای پلن (اختیاری)</label>
+        <input id="f_code" name="code">
+      </div>
+      <div class="field">
+        <label for="f_vol">حجم به گیگابایت (۰ = نامحدود)</label>
+        <input id="f_vol" name="volume_gb" type="number" min="0" value="0" required>
+      </div>
+      <div class="field">
+        <label for="f_days">مدت اعتبار (روز)</label>
+        <input id="f_days" name="duration_days" type="number" min="1" value="30" required>
+      </div>
+      <div class="field">
+        <label for="f_ip">محدودیت کاربر همزمان (Limit IP)</label>
+        <input id="f_ip" name="limit_ip" type="number" min="1" value="2" required>
+      </div>
+      <div class="field">
+        <label for="f_price">قیمت به تومان</label>
+        <input id="f_price" name="price" type="number" min="0" value="250000" required>
+      </div>
+      <div class="field">
+        <label for="f_usd">قیمت به دلار (برای OxaPay)</label>
+        <input id="f_usd" name="price_usd" type="number" min="0" step="0.01" value="1">
+      </div>
+    </div>
+
+    <div class="inbound-picker">
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between">
+        <div class="field" style="flex:1;min-width:220px">
+          <label for="inb_search">انتخاب Inboundهای 3x-ui (چندانتخابی + جستجو)</label>
+          <input id="inb_search" type="search" oninput="filterInbounds(this.value)">
+        </div>
+        <div style="display:flex;gap:8px;align-self:flex-end">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="toggleAllInbounds(true)">انتخاب همه</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="toggleAllInbounds(false)">پاک کردن انتخاب</button>
+        </div>
+      </div>
+
+      {{if .Inbounds}}
+      <div class="inbound-list" id="inbound_list">
+        {{range .Inbounds}}
+        <label class="inbound-item" data-search="{{.ID}} {{.Remark}} {{.Protocol}} {{.Port}}">
+          <input type="checkbox" name="inbound_ids" value="{{.ID}}">
+          <div>
+            <div><strong>#{{.ID}} — {{if .Remark}}{{.Remark}}{{else}}بدون نام{{end}}</strong></div>
+            <div class="muted">{{upper .Protocol}} • پورت {{.Port}} • {{if .Enable}}فعال{{else}}غیرفعال{{end}}</div>
+          </div>
+        </label>
+        {{end}}
+      </div>
+      {{else}}
+      <div class="field" style="margin-top:10px">
+        <label for="f_inb_manual">شناسه Inbound (دستی در صورت عدم دسترسی به پنل)</label>
+        <input id="f_inb_manual" name="inbound_id" type="number" min="1" value="3">
+      </div>
+      {{end}}
+    </div>
+
+    <div style="margin-top:14px">
+      <button class="btn" type="submit">ذخیره پلن برای Inboundهای انتخاب‌شده</button>
+    </div>
   </form>
 </div>
+
 <table>
   <thead><tr><th>کد</th><th>عنوان</th><th>پروتکل</th><th>حجم / مدت</th><th>IP</th><th>تومان / دلار</th><th>Inbound</th><th>وضعیت</th><th>عملیات</th></tr></thead>
   <tbody>
@@ -596,17 +830,35 @@ const templatesHTML = `
       <td style="display:flex;gap:6px">
         <form method="post" action="/plans/toggle" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-          <button class="btn btn-warn" type="submit">تغییر وضعیت</button>
+          <button class="btn btn-warn btn-sm" type="submit">تغییر وضعیت</button>
         </form>
         <form method="post" action="/plans/delete" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-          <button class="btn btn-bad" type="submit">حذف</button>
+          <button class="btn btn-bad btn-sm" type="submit">حذف</button>
         </form>
       </td>
     </tr>
   {{else}}<tr><td colspan="9" class="muted">پلنی ثبت نشده است.</td></tr>{{end}}
   </tbody>
 </table>
+
+<script>
+function filterInbounds(q) {
+  q = (q || '').trim().toLowerCase();
+  document.querySelectorAll('#inbound_list .inbound-item').forEach(function(el) {
+    var hay = (el.getAttribute('data-search') || '').toLowerCase();
+    el.style.display = (!q || hay.indexOf(q) !== -1) ? 'flex' : 'none';
+  });
+}
+function toggleAllInbounds(checked) {
+  document.querySelectorAll('#inbound_list .inbound-item').forEach(function(el) {
+    if (el.style.display !== 'none') {
+      var cb = el.querySelector('input[type=checkbox]');
+      if (cb) cb.checked = checked;
+    }
+  });
+}
+</script>
 {{template "foot" .}}{{end}}
 
 {{define "users"}}{{template "head" .}}
@@ -622,5 +874,80 @@ const templatesHTML = `
   {{else}}<tr><td colspan="5" class="muted">کاربری ثبت نشده است.</td></tr>{{end}}
   </tbody>
 </table>
+{{template "foot" .}}{{end}}
+
+{{define "settings"}}{{template "head" .}}
+{{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
+{{if .PanelErr}}<div class="err">خطا در ارتباط با 3x-ui: {{.PanelErr}}</div>{{end}}
+<form method="post" action="/settings">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+
+  <div class="card">
+    <h3 style="margin-top:0">تنظیمات پرداخت کارت‌به‌کارت</h3>
+    <div class="form-grid">
+      <div class="field">
+        <label for="s_card">شماره کارت</label>
+        <input id="s_card" name="card_number" value="{{.Cfg.CardNumber}}">
+      </div>
+      <div class="field">
+        <label for="s_holder">نام صاحب کارت</label>
+        <input id="s_holder" name="cardholder_name" value="{{.Cfg.CardholderName}}">
+      </div>
+      <div class="field">
+        <label for="s_bank">نام بانک</label>
+        <input id="s_bank" name="card_bank_name" value="{{.Cfg.CardBankName}}">
+      </div>
+    </div>
+    <div class="field" style="margin-top:12px">
+      <label for="s_instr">متن راهنمای پرداخت</label>
+      <textarea id="s_instr" name="payment_instructions" rows="2">{{.Cfg.PaymentInstructions}}</textarea>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">تنظیمات درگاه رمزارزی OxaPay</h3>
+    <div class="form-grid">
+      <div class="field">
+        <label for="s_oxa">کلید مرچنت OxaPay {{if .OxaMask}}(فعلی: {{.OxaMask}}){{end}}</label>
+        <input id="s_oxa" name="oxapay_merchant_api_key" type="password" value="">
+      </div>
+      <div class="field">
+        <label for="s_usd_rate">نرخ دلار (تومان)</label>
+        <input id="s_usd_rate" name="dollar_rate_toman" type="number" min="0" value="{{.Cfg.DollarRateToman}}">
+      </div>
+    </div>
+    <label class="check-row"><input type="checkbox" name="oxapay_fee_by_payer" {{if .Cfg.OxaPayFeeByPayer}}checked{{end}}> کارمزد شبکه بر عهده خریدار باشد</label>
+    <label class="check-row"><input type="checkbox" name="oxapay_sandbox" {{if .Cfg.OxaPaySandbox}}checked{{end}}> فعال‌سازی حالت آزمایشی (Sandbox)</label>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">تنظیمات پنل 3x-ui و اکانت تست</h3>
+    <div class="form-grid">
+      <div class="field">
+        <label for="s_test_inb">Inbound پیش‌فرض اکانت تست</label>
+        {{if .Inbounds}}
+        <select id="s_test_inb" name="test_inbound_id">
+          <option value="">-- غیرفعال --</option>
+          {{range .Inbounds}}
+          <option value="{{.ID}}" {{if eq (printf "%d" .ID) $.TestInboundID}}selected{{end}}>#{{.ID}} — {{.Remark}} ({{upper .Protocol}} • {{.Port}})</option>
+          {{end}}
+        </select>
+        {{else}}
+        <input id="s_test_inb" name="test_inbound_id" type="number" value="{{.TestInboundID}}">
+        {{end}}
+      </div>
+      <div class="field">
+        <label for="s_host">آدرس عمومی سرور VPN (اختیاری)</label>
+        <input id="s_host" name="vpn_public_host" value="{{.Cfg.PublicHost}}">
+      </div>
+      <div class="field">
+        <label for="s_sub">آدرس پایه لینک اشتراک (Subscription URL)</label>
+        <input id="s_sub" name="xui_sub_url" value="{{.Cfg.XUISubURL}}">
+      </div>
+    </div>
+  </div>
+
+  <button class="btn" type="submit">ذخیره تمام تنظیمات</button>
+</form>
 {{template "foot" .}}{{end}}
 `
