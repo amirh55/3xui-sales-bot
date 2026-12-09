@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+data/
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.log
+3xui-sales-bot
+3xui-sales-bot.exe

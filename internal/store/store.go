@@ -1,0 +1,445 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/amirh55/3xui-sales-bot/internal/config"
+	_ "modernc.org/sqlite"
+)
+
+type Plan struct {
+	ID        int64
+	Code      string
+	Title     string
+	Protocol  string
+	VolumeGB  int
+	Months    int
+	Price     int64
+	InboundID int
+	Enabled   bool
+}
+
+type Order struct {
+	ID               int64
+	TelegramID       int64
+	PlanID           int64
+	RenewalAccountID int64
+	Protocol         string
+	VolumeGB         int
+	Months           int
+	Price            int64
+	InboundID        int
+	Username         string
+	Status           string
+	ReceiptFileID    string
+	CreatedAt        string
+}
+
+type Account struct {
+	ID            int64
+	TelegramID    int64
+	OrderID       int64
+	InboundID     int
+	Protocol      string
+	Username      string
+	PanelIdentity string
+	Credential    string
+	SubID         string
+	VolumeGB      int
+	ExpiryMS      int64
+	Status        string
+	CreatedAt     string
+}
+
+type Stats struct {
+	UsersCount    int
+	ActiveAccs    int
+	PaidOrders    int
+	PendingOrders int
+	TotalRevenue  int64
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(dbPath string, defaults []config.DefaultPlan) (*Store, error) {
+	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+
+	s := &Store{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.seedPlans(context.Background(), defaults); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	stmts := []string{
+		`PRAGMA foreign_keys = ON;`,
+		`CREATE TABLE IF NOT EXISTS users (
+			telegram_id INTEGER PRIMARY KEY,
+			username TEXT NOT NULL DEFAULT '',
+			full_name TEXT NOT NULL DEFAULT '',
+			trial_claimed INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS plans (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			code TEXT NOT NULL UNIQUE,
+			title TEXT NOT NULL,
+			protocol TEXT NOT NULL,
+			volume_gb INTEGER NOT NULL,
+			months INTEGER NOT NULL,
+			price INTEGER NOT NULL,
+			inbound_id INTEGER NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1
+		);`,
+		`CREATE TABLE IF NOT EXISTS orders (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			telegram_id INTEGER NOT NULL,
+			plan_id INTEGER NOT NULL DEFAULT 0,
+			renewal_account_id INTEGER NOT NULL DEFAULT 0,
+			protocol TEXT NOT NULL,
+			volume_gb INTEGER NOT NULL,
+			months INTEGER NOT NULL,
+			price INTEGER NOT NULL,
+			inbound_id INTEGER NOT NULL,
+			username TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'awaiting_receipt',
+			receipt_file_id TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS accounts (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			telegram_id INTEGER NOT NULL,
+			order_id INTEGER NOT NULL DEFAULT 0,
+			inbound_id INTEGER NOT NULL,
+			protocol TEXT NOT NULL,
+			username TEXT NOT NULL UNIQUE,
+			panel_identity TEXT NOT NULL,
+			credential TEXT NOT NULL,
+			sub_id TEXT NOT NULL DEFAULT '',
+			volume_gb INTEGER NOT NULL,
+			expiry_ms INTEGER NOT NULL,
+			status TEXT NOT NULL DEFAULT 'active',
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) seedPlans(ctx context.Context, defaults []config.DefaultPlan) error {
+	for _, p := range defaults {
+		if p.Code == "" || p.Protocol == "" || p.Inbound <= 0 {
+			continue
+		}
+		title := p.Title
+		if title == "" {
+			title = p.Code
+		}
+		_, err := s.db.ExecContext(ctx, `
+			INSERT INTO plans (code, title, protocol, volume_gb, months, price, inbound_id, enabled)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+			ON CONFLICT(code) DO NOTHING
+		`, p.Code, title, strings.ToLower(p.Protocol), p.VolumeGB, p.Months, p.Price, p.Inbound)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) UpsertUser(ctx context.Context, telegramID int64, username, fullName string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO users (telegram_id, username, full_name)
+		VALUES (?, ?, ?)
+		ON CONFLICT(telegram_id) DO UPDATE SET
+			username = excluded.username,
+			full_name = excluded.full_name
+	`, telegramID, username, fullName)
+	return err
+}
+
+func (s *Store) HasClaimedTrial(ctx context.Context, telegramID int64) (bool, error) {
+	var claimed int
+	err := s.db.QueryRowContext(ctx, `SELECT trial_claimed FROM users WHERE telegram_id = ?`, telegramID).Scan(&claimed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return claimed != 0, err
+}
+
+func (s *Store) MarkTrialClaimed(ctx context.Context, telegramID int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE users SET trial_claimed = 1 WHERE telegram_id = ?`, telegramID)
+	return err
+}
+
+func (s *Store) ListPlans(ctx context.Context, onlyEnabled bool) ([]Plan, error) {
+	q := `SELECT id, code, title, protocol, volume_gb, months, price, inbound_id, enabled FROM plans`
+	if onlyEnabled {
+		q += ` WHERE enabled = 1`
+	}
+	q += ` ORDER BY id ASC`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Plan
+	for rows.Next() {
+		var p Plan
+		var enabled int
+		if err := rows.Scan(&p.ID, &p.Code, &p.Title, &p.Protocol, &p.VolumeGB, &p.Months, &p.Price, &p.InboundID, &enabled); err != nil {
+			return nil, err
+		}
+		p.Enabled = enabled != 0
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetPlan(ctx context.Context, id int64) (*Plan, error) {
+	var p Plan
+	var enabled int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, code, title, protocol, volume_gb, months, price, inbound_id, enabled
+		FROM plans WHERE id = ?
+	`, id).Scan(&p.ID, &p.Code, &p.Title, &p.Protocol, &p.VolumeGB, &p.Months, &p.Price, &p.InboundID, &enabled)
+	if err != nil {
+		return nil, err
+	}
+	p.Enabled = enabled != 0
+	return &p, nil
+}
+
+func (s *Store) CreatePlan(ctx context.Context, p Plan) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO plans (code, title, protocol, volume_gb, months, price, inbound_id, enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+	`, p.Code, p.Title, strings.ToLower(p.Protocol), p.VolumeGB, p.Months, p.Price, p.InboundID)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) DeletePlan(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM plans WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) UsernameExistsInDB(ctx context.Context, username string) (bool, error) {
+	var cnt int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM accounts WHERE lower(username) = lower(?)`, username).Scan(&cnt)
+	if err != nil {
+		return false, err
+	}
+	if cnt > 0 {
+		return true, nil
+	}
+	err = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM orders
+		WHERE lower(username) = lower(?) AND status IN ('awaiting_receipt', 'review', 'paid')
+	`, username).Scan(&cnt)
+	return cnt > 0, err
+}
+
+func (s *Store) CreateOrder(ctx context.Context, telegramID int64, p *Plan, username string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO orders (telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, price, inbound_id, username, status)
+		VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'awaiting_receipt')
+	`, telegramID, p.ID, p.Protocol, p.VolumeGB, p.Months, p.Price, p.InboundID, username)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) CreateRenewalOrder(ctx context.Context, telegramID int64, acc *Account, p *Plan) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO orders (telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, price, inbound_id, username, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_receipt')
+	`, telegramID, p.ID, acc.ID, acc.Protocol, p.VolumeGB, p.Months, p.Price, acc.InboundID, acc.Username)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) AttachReceipt(ctx context.Context, orderID int64, telegramID int64, fileID string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE orders SET receipt_file_id = ?, status = 'review'
+		WHERE id = ? AND telegram_id = ? AND status = 'awaiting_receipt'
+	`, fileID, orderID, telegramID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("سفارش در وضعیت انتظار رسید یافت نشد")
+	}
+	return nil
+}
+
+func (s *Store) GetOrder(ctx context.Context, id int64) (*Order, error) {
+	var o Order
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, price, inbound_id, username, status, receipt_file_id, created_at
+		FROM orders WHERE id = ?
+	`, id).Scan(&o.ID, &o.TelegramID, &o.PlanID, &o.RenewalAccountID, &o.Protocol, &o.VolumeGB, &o.Months, &o.Price, &o.InboundID, &o.Username, &o.Status, &o.ReceiptFileID, &o.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+func (s *Store) ListPendingOrders(ctx context.Context) ([]Order, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, price, inbound_id, username, status, receipt_file_id, created_at
+		FROM orders WHERE status = 'review' ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Order
+	for rows.Next() {
+		var o Order
+		if err := rows.Scan(&o.ID, &o.TelegramID, &o.PlanID, &o.RenewalAccountID, &o.Protocol, &o.VolumeGB, &o.Months, &o.Price, &o.InboundID, &o.Username, &o.Status, &o.ReceiptFileID, &o.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetOrderStatus(ctx context.Context, orderID int64, status string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE orders SET status = ? WHERE id = ?`, status, orderID)
+	return err
+}
+
+func (s *Store) CreateAccount(ctx context.Context, a Account) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO accounts (telegram_id, order_id, inbound_id, protocol, username, panel_identity, credential, sub_id, volume_gb, expiry_ms, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+	`, a.TelegramID, a.OrderID, a.InboundID, a.Protocol, a.Username, a.PanelIdentity, a.Credential, a.SubID, a.VolumeGB, a.ExpiryMS)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) ListUserAccounts(ctx context.Context, telegramID int64) ([]Account, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, telegram_id, order_id, inbound_id, protocol, username, panel_identity, credential, sub_id, volume_gb, expiry_ms, status, created_at
+		FROM accounts WHERE telegram_id = ? ORDER BY id DESC
+	`, telegramID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Account
+	for rows.Next() {
+		var a Account
+		if err := rows.Scan(&a.ID, &a.TelegramID, &a.OrderID, &a.InboundID, &a.Protocol, &a.Username, &a.PanelIdentity, &a.Credential, &a.SubID, &a.VolumeGB, &a.ExpiryMS, &a.Status, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetAccount(ctx context.Context, id int64) (*Account, error) {
+	var a Account
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, telegram_id, order_id, inbound_id, protocol, username, panel_identity, credential, sub_id, volume_gb, expiry_ms, status, created_at
+		FROM accounts WHERE id = ?
+	`, id).Scan(&a.ID, &a.TelegramID, &a.OrderID, &a.InboundID, &a.Protocol, &a.Username, &a.PanelIdentity, &a.Credential, &a.SubID, &a.VolumeGB, &a.ExpiryMS, &a.Status, &a.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func (s *Store) UpdateAccountExpiryAndVolume(ctx context.Context, id int64, expiryMS int64, volumeGB int) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET expiry_ms = ?, volume_gb = ?, status = 'active' WHERE id = ?`, expiryMS, volumeGB, id)
+	return err
+}
+
+func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+func (s *Store) SetSetting(ctx context.Context, key, val string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO settings (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, key, val)
+	return err
+}
+
+func (s *Store) GetStats(ctx context.Context) (Stats, error) {
+	var st Stats
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM users`).Scan(&st.UsersCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM accounts WHERE status = 'active'`).Scan(&st.ActiveAccs)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1), COALESCE(SUM(price), 0) FROM orders WHERE status = 'paid'`).Scan(&st.PaidOrders, &st.TotalRevenue)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM orders WHERE status = 'review'`).Scan(&st.PendingOrders)
+	return st, nil
+}
+
+func (s *Store) AllUserIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT telegram_id FROM users`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
