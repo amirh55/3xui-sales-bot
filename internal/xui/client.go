@@ -57,6 +57,7 @@ type Client struct {
 	baseURL  string
 	username string
 	password string
+	apiToken string
 	http     *http.Client
 
 	mu       sync.Mutex
@@ -64,6 +65,10 @@ type Client struct {
 }
 
 func NewClient(baseURL, username, password string, verifyTLS bool) *Client {
+	return NewClientWithAuth(baseURL, username, password, "", verifyTLS)
+}
+
+func NewClientWithAuth(baseURL, username, password, apiToken string, verifyTLS bool) *Client {
 	jar, _ := cookiejar.New(nil)
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: !verifyTLS},
@@ -72,6 +77,7 @@ func NewClient(baseURL, username, password string, verifyTLS bool) *Client {
 		baseURL:  strings.TrimRight(baseURL, "/"),
 		username: username,
 		password: password,
+		apiToken: strings.TrimSpace(apiToken),
 		http: &http.Client{
 			Timeout:   25 * time.Second,
 			Jar:       jar,
@@ -123,12 +129,14 @@ func (c *Client) Login(ctx context.Context) error {
 }
 
 func (c *Client) doForm(ctx context.Context, method, path string, form url.Values) (*apiResponse, error) {
-	c.mu.Lock()
-	needLogin := !c.loggedIn
-	c.mu.Unlock()
-	if needLogin {
-		if err := c.Login(ctx); err != nil {
-			return nil, err
+	if c.apiToken == "" {
+		c.mu.Lock()
+		needLogin := !c.loggedIn
+		c.mu.Unlock()
+		if needLogin {
+			if err := c.Login(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -136,8 +144,8 @@ func (c *Client) doForm(ctx context.Context, method, path string, form url.Value
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound ||
-		(resp.StatusCode >= 300 && resp.StatusCode < 400) {
+	if c.apiToken == "" && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound ||
+		(resp.StatusCode >= 300 && resp.StatusCode < 400)) {
 		resp.Body.Close()
 		c.mu.Lock()
 		c.loggedIn = false
@@ -165,6 +173,9 @@ func (c *Client) send(ctx context.Context, method, path string, form url.Values)
 	}
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if c.apiToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiToken)
 	}
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Accept", "application/json")

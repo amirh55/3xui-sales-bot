@@ -13,15 +13,18 @@ import (
 )
 
 type Plan struct {
-	ID        int64
-	Code      string
-	Title     string
-	Protocol  string
-	VolumeGB  int
-	Months    int
-	Price     int64
-	InboundID int
-	Enabled   bool
+	ID           int64
+	Code         string
+	Title        string
+	Protocol     string
+	VolumeGB     int
+	Months       int
+	DurationDays int
+	LimitIP      int
+	Price        int64
+	PriceUSD     float64
+	InboundID    int
+	Enabled      bool
 }
 
 type Order struct {
@@ -32,11 +35,15 @@ type Order struct {
 	Protocol         string
 	VolumeGB         int
 	Months           int
+	DurationDays     int
+	LimitIP          int
 	Price            int64
+	PriceUSD         float64
 	InboundID        int
 	Username         string
 	Status           string
 	ReceiptFileID    string
+	OxaPayTrackID    string
 	CreatedAt        string
 }
 
@@ -112,8 +119,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			title TEXT NOT NULL,
 			protocol TEXT NOT NULL,
 			volume_gb INTEGER NOT NULL,
-			months INTEGER NOT NULL,
+			months INTEGER NOT NULL DEFAULT 0,
+			duration_days INTEGER NOT NULL DEFAULT 30,
+			limit_ip INTEGER NOT NULL DEFAULT 1,
 			price INTEGER NOT NULL,
+			price_usd REAL NOT NULL DEFAULT 0,
 			inbound_id INTEGER NOT NULL,
 			enabled INTEGER NOT NULL DEFAULT 1
 		);`,
@@ -124,12 +134,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			renewal_account_id INTEGER NOT NULL DEFAULT 0,
 			protocol TEXT NOT NULL,
 			volume_gb INTEGER NOT NULL,
-			months INTEGER NOT NULL,
+			months INTEGER NOT NULL DEFAULT 0,
+			duration_days INTEGER NOT NULL DEFAULT 30,
+			limit_ip INTEGER NOT NULL DEFAULT 1,
 			price INTEGER NOT NULL,
+			price_usd REAL NOT NULL DEFAULT 0,
 			inbound_id INTEGER NOT NULL,
 			username TEXT NOT NULL,
 			status TEXT NOT NULL DEFAULT 'awaiting_receipt',
 			receipt_file_id TEXT NOT NULL DEFAULT '',
+			oxapay_track_id TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 		);`,
 		`CREATE TABLE IF NOT EXISTS accounts (
@@ -169,11 +183,22 @@ func (s *Store) seedPlans(ctx context.Context, defaults []config.DefaultPlan) er
 		if title == "" {
 			title = p.Code
 		}
+		days := p.DurationDays
+		if days <= 0 && p.Months > 0 {
+			days = p.Months * 30
+		}
+		if days <= 0 {
+			days = 30
+		}
+		limitIP := p.LimitIP
+		if limitIP <= 0 {
+			limitIP = 1
+		}
 		_, err := s.db.ExecContext(ctx, `
-			INSERT INTO plans (code, title, protocol, volume_gb, months, price, inbound_id, enabled)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+			INSERT INTO plans (code, title, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, enabled)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
 			ON CONFLICT(code) DO NOTHING
-		`, p.Code, title, strings.ToLower(p.Protocol), p.VolumeGB, p.Months, p.Price, p.Inbound)
+		`, p.Code, title, strings.ToLower(p.Protocol), p.VolumeGB, p.Months, days, limitIP, p.Price, p.PriceUSD, p.Inbound)
 		if err != nil {
 			return err
 		}
@@ -207,7 +232,7 @@ func (s *Store) MarkTrialClaimed(ctx context.Context, telegramID int64) error {
 }
 
 func (s *Store) ListPlans(ctx context.Context, onlyEnabled bool) ([]Plan, error) {
-	q := `SELECT id, code, title, protocol, volume_gb, months, price, inbound_id, enabled FROM plans`
+	q := `SELECT id, code, title, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, enabled FROM plans`
 	if onlyEnabled {
 		q += ` WHERE enabled = 1`
 	}
@@ -222,7 +247,7 @@ func (s *Store) ListPlans(ctx context.Context, onlyEnabled bool) ([]Plan, error)
 	for rows.Next() {
 		var p Plan
 		var enabled int
-		if err := rows.Scan(&p.ID, &p.Code, &p.Title, &p.Protocol, &p.VolumeGB, &p.Months, &p.Price, &p.InboundID, &enabled); err != nil {
+		if err := rows.Scan(&p.ID, &p.Code, &p.Title, &p.Protocol, &p.VolumeGB, &p.Months, &p.DurationDays, &p.LimitIP, &p.Price, &p.PriceUSD, &p.InboundID, &enabled); err != nil {
 			return nil, err
 		}
 		p.Enabled = enabled != 0
@@ -235,9 +260,9 @@ func (s *Store) GetPlan(ctx context.Context, id int64) (*Plan, error) {
 	var p Plan
 	var enabled int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, code, title, protocol, volume_gb, months, price, inbound_id, enabled
+		SELECT id, code, title, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, enabled
 		FROM plans WHERE id = ?
-	`, id).Scan(&p.ID, &p.Code, &p.Title, &p.Protocol, &p.VolumeGB, &p.Months, &p.Price, &p.InboundID, &enabled)
+	`, id).Scan(&p.ID, &p.Code, &p.Title, &p.Protocol, &p.VolumeGB, &p.Months, &p.DurationDays, &p.LimitIP, &p.Price, &p.PriceUSD, &p.InboundID, &enabled)
 	if err != nil {
 		return nil, err
 	}
@@ -246,10 +271,21 @@ func (s *Store) GetPlan(ctx context.Context, id int64) (*Plan, error) {
 }
 
 func (s *Store) CreatePlan(ctx context.Context, p Plan) (int64, error) {
+	days := p.DurationDays
+	if days <= 0 && p.Months > 0 {
+		days = p.Months * 30
+	}
+	if days <= 0 {
+		days = 30
+	}
+	limitIP := p.LimitIP
+	if limitIP <= 0 {
+		limitIP = 1
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO plans (code, title, protocol, volume_gb, months, price, inbound_id, enabled)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-	`, p.Code, p.Title, strings.ToLower(p.Protocol), p.VolumeGB, p.Months, p.Price, p.InboundID)
+		INSERT INTO plans (code, title, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+	`, p.Code, p.Title, strings.ToLower(p.Protocol), p.VolumeGB, p.Months, days, limitIP, p.Price, p.PriceUSD, p.InboundID)
 	if err != nil {
 		return 0, err
 	}
@@ -278,10 +314,14 @@ func (s *Store) UsernameExistsInDB(ctx context.Context, username string) (bool, 
 }
 
 func (s *Store) CreateOrder(ctx context.Context, telegramID int64, p *Plan, username string) (int64, error) {
+	days := p.DurationDays
+	if days <= 0 {
+		days = p.Months * 30
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO orders (telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, price, inbound_id, username, status)
-		VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'awaiting_receipt')
-	`, telegramID, p.ID, p.Protocol, p.VolumeGB, p.Months, p.Price, p.InboundID, username)
+		INSERT INTO orders (telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, username, status)
+		VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_receipt')
+	`, telegramID, p.ID, p.Protocol, p.VolumeGB, p.Months, days, p.LimitIP, p.Price, p.PriceUSD, p.InboundID, username)
 	if err != nil {
 		return 0, err
 	}
@@ -289,14 +329,23 @@ func (s *Store) CreateOrder(ctx context.Context, telegramID int64, p *Plan, user
 }
 
 func (s *Store) CreateRenewalOrder(ctx context.Context, telegramID int64, acc *Account, p *Plan) (int64, error) {
+	days := p.DurationDays
+	if days <= 0 {
+		days = p.Months * 30
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO orders (telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, price, inbound_id, username, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_receipt')
-	`, telegramID, p.ID, acc.ID, acc.Protocol, p.VolumeGB, p.Months, p.Price, acc.InboundID, acc.Username)
+		INSERT INTO orders (telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, username, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_receipt')
+	`, telegramID, p.ID, acc.ID, acc.Protocol, p.VolumeGB, p.Months, days, p.LimitIP, p.Price, p.PriceUSD, acc.InboundID, acc.Username)
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+func (s *Store) SetOxaPayTrackID(ctx context.Context, orderID int64, trackID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE orders SET oxapay_track_id = ? WHERE id = ?`, trackID, orderID)
+	return err
 }
 
 func (s *Store) AttachReceipt(ctx context.Context, orderID int64, telegramID int64, fileID string) error {
@@ -317,9 +366,9 @@ func (s *Store) AttachReceipt(ctx context.Context, orderID int64, telegramID int
 func (s *Store) GetOrder(ctx context.Context, id int64) (*Order, error) {
 	var o Order
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, price, inbound_id, username, status, receipt_file_id, created_at
+		SELECT id, telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, username, status, receipt_file_id, oxapay_track_id, created_at
 		FROM orders WHERE id = ?
-	`, id).Scan(&o.ID, &o.TelegramID, &o.PlanID, &o.RenewalAccountID, &o.Protocol, &o.VolumeGB, &o.Months, &o.Price, &o.InboundID, &o.Username, &o.Status, &o.ReceiptFileID, &o.CreatedAt)
+	`, id).Scan(&o.ID, &o.TelegramID, &o.PlanID, &o.RenewalAccountID, &o.Protocol, &o.VolumeGB, &o.Months, &o.DurationDays, &o.LimitIP, &o.Price, &o.PriceUSD, &o.InboundID, &o.Username, &o.Status, &o.ReceiptFileID, &o.OxaPayTrackID, &o.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +377,7 @@ func (s *Store) GetOrder(ctx context.Context, id int64) (*Order, error) {
 
 func (s *Store) ListPendingOrders(ctx context.Context) ([]Order, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, price, inbound_id, username, status, receipt_file_id, created_at
+		SELECT id, telegram_id, plan_id, renewal_account_id, protocol, volume_gb, months, duration_days, limit_ip, price, price_usd, inbound_id, username, status, receipt_file_id, oxapay_track_id, created_at
 		FROM orders WHERE status = 'review' ORDER BY id ASC
 	`)
 	if err != nil {
@@ -339,7 +388,7 @@ func (s *Store) ListPendingOrders(ctx context.Context) ([]Order, error) {
 	var out []Order
 	for rows.Next() {
 		var o Order
-		if err := rows.Scan(&o.ID, &o.TelegramID, &o.PlanID, &o.RenewalAccountID, &o.Protocol, &o.VolumeGB, &o.Months, &o.Price, &o.InboundID, &o.Username, &o.Status, &o.ReceiptFileID, &o.CreatedAt); err != nil {
+		if err := rows.Scan(&o.ID, &o.TelegramID, &o.PlanID, &o.RenewalAccountID, &o.Protocol, &o.VolumeGB, &o.Months, &o.DurationDays, &o.LimitIP, &o.Price, &o.PriceUSD, &o.InboundID, &o.Username, &o.Status, &o.ReceiptFileID, &o.OxaPayTrackID, &o.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, o)

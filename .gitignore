@@ -8,3 +8,4 @@ data/
 *.log
 3xui-sales-bot
 3xui-sales-bot.exe
+dist/

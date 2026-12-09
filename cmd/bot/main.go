@@ -11,6 +11,7 @@ import (
 
 	"github.com/amirh55/3xui-sales-bot/internal/bot"
 	"github.com/amirh55/3xui-sales-bot/internal/config"
+	"github.com/amirh55/3xui-sales-bot/internal/oxapay"
 	"github.com/amirh55/3xui-sales-bot/internal/store"
 	"github.com/amirh55/3xui-sales-bot/internal/xui"
 )
@@ -27,7 +28,8 @@ func main() {
 	}
 	defer st.Close()
 
-	panel := xui.NewClient(cfg.XUIBaseURL, cfg.XUIUsername, cfg.XUIPassword, cfg.XUIVerifyTLS)
+	panel := xui.NewClientWithAuth(cfg.XUIBaseURL, cfg.XUIUsername, cfg.XUIPassword, cfg.XUIAPIToken, cfg.XUIVerifyTLS)
+	oxa := oxapay.NewClient(cfg.OxaPayAPIKey, cfg.OxaPaySandbox, cfg.OxaPayFeeByPayer)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -54,7 +56,7 @@ func main() {
 		}
 	}()
 
-	tgBot, err := bot.New(cfg, st, panel)
+	tgBot, err := bot.New(cfg, st, panel, oxa)
 	if err != nil {
 		log.Fatalf("telegram bot init error: %v", err)
 	}

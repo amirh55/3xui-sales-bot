@@ -53,6 +53,16 @@ func AddMonthsMS(months int, fromMS int64) int64 {
 	return base.AddDate(0, months, 0).UnixMilli()
 }
 
+func AddDaysMS(days int, fromMS int64) int64 {
+	var base time.Time
+	if fromMS > 0 {
+		base = time.UnixMilli(fromMS).UTC()
+	} else {
+		base = time.Now().UTC()
+	}
+	return base.Add(time.Duration(days) * 24 * time.Hour).UnixMilli()
+}
+
 func randomPassword(n int) string {
 	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	buf := make([]byte, n)
@@ -80,6 +90,21 @@ func CreatePanelAccount(
 	months int,
 	trial bool,
 ) (*CreatedAccount, error) {
+	return CreatePanelAccountWithOptions(ctx, panel, protocol, inboundID, username, telegramID, volumeGB, months*30, 1, trial)
+}
+
+func CreatePanelAccountWithOptions(
+	ctx context.Context,
+	panel *xui.Client,
+	protocol string,
+	inboundID int,
+	username string,
+	telegramID int64,
+	volumeGB int,
+	durationDays int,
+	limitIP int,
+	trial bool,
+) (*CreatedAccount, error) {
 	protocol = strings.ToLower(strings.TrimSpace(protocol))
 	idField, ok := SupportedProtocols[protocol]
 	if !ok {
@@ -97,18 +122,22 @@ func CreatePanelAccount(
 		return nil, fmt.Errorf("Inbound %d فعال یا از نوع %s نیست", inboundID, protocol)
 	}
 
+	if limitIP <= 0 {
+		limitIP = 1
+	}
+
 	var expiry int64
 	if trial {
 		expiry = time.Now().UTC().Add(24 * time.Hour).UnixMilli()
-	} else if months > 0 {
-		expiry = AddMonthsMS(months, 0)
+	} else if durationDays > 0 {
+		expiry = AddDaysMS(durationDays, 0)
 	}
 
 	subID := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	client := map[string]any{
 		"email":      username,
 		"enable":     true,
-		"limitIp":    1,
+		"limitIp":    limitIP,
 		"totalGB":    GBBytes(volumeGB),
 		"expiryTime": expiry,
 		"tgId":       telegramID,
@@ -174,7 +203,7 @@ func CreatePanelAccount(
 	}, nil
 }
 
-func RenewPanelAccount(ctx context.Context, panel *xui.Client, inboundID int, protocol, identity string, currentExpiryMS int64, months, volumeGB int) (int64, error) {
+func RenewPanelAccount(ctx context.Context, panel *xui.Client, inboundID int, protocol, identity string, currentExpiryMS int64, durationDays, volumeGB int) (int64, error) {
 	protocol = strings.ToLower(strings.TrimSpace(protocol))
 	idField, ok := SupportedProtocols[protocol]
 	if !ok {
@@ -208,7 +237,7 @@ func RenewPanelAccount(ctx context.Context, panel *xui.Client, inboundID int, pr
 		cur = v
 	}
 	base := max(now, cur)
-	newExpiry := AddMonthsMS(months, base)
+	newExpiry := AddDaysMS(durationDays, base)
 
 	match["expiryTime"] = newExpiry
 	match["totalGB"] = GBBytes(volumeGB)

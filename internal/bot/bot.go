@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/amirh55/3xui-sales-bot/internal/config"
+	"github.com/amirh55/3xui-sales-bot/internal/oxapay"
 	"github.com/amirh55/3xui-sales-bot/internal/service"
 	"github.com/amirh55/3xui-sales-bot/internal/store"
 	"github.com/amirh55/3xui-sales-bot/internal/xui"
@@ -29,16 +30,17 @@ type userSession struct {
 }
 
 type Bot struct {
-	api   *tgbotapi.BotAPI
-	cfg   *config.Config
-	store *store.Store
-	panel *xui.Client
+	api    *tgbotapi.BotAPI
+	cfg    *config.Config
+	store  *store.Store
+	panel  *xui.Client
+	oxapay *oxapay.Client
 
 	mu       sync.Mutex
 	sessions map[int64]*userSession
 }
 
-func New(cfg *config.Config, st *store.Store, panel *xui.Client) (*Bot, error) {
+func New(cfg *config.Config, st *store.Store, panel *xui.Client, oxa *oxapay.Client) (*Bot, error) {
 	api, err := tgbotapi.NewBotAPI(cfg.BotToken)
 	if err != nil {
 		return nil, err
@@ -48,6 +50,7 @@ func New(cfg *config.Config, st *store.Store, panel *xui.Client) (*Bot, error) {
 		cfg:      cfg,
 		store:    st,
 		panel:    panel,
+		oxapay:   oxa,
 		sessions: make(map[int64]*userSession),
 	}, nil
 }
@@ -202,6 +205,15 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 			pid, _ := strconv.ParseInt(parts[1], 10, 64)
 			b.createRenewalOrder(ctx, uid, aid, pid)
 		}
+	case strings.HasPrefix(data, "pay:card:"):
+		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:card:"), 10, 64)
+		b.selectCardPayment(ctx, uid, oid)
+	case strings.HasPrefix(data, "pay:oxapay:"):
+		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:oxapay:"), 10, 64)
+		b.startOxaPayPayment(ctx, uid, oid)
+	case strings.HasPrefix(data, "pay:oxacheck:"):
+		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:oxacheck:"), 10, 64)
+		b.checkOxaPayPayment(ctx, uid, oid)
 	case data == "support:info":
 		b.sendText(uid, "برای دریافت پشتیبانی، پیام خود را با ذکر نام کاربری سرویس ارسال کنید تا ادمین بررسی کند.")
 
@@ -307,7 +319,7 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 		}
 		sess.orderID = oid
 		sess.step = "await_receipt"
-		b.sendPaymentInstructions(uid, oid, plan.Price)
+		b.showPaymentOptions(uid, oid, plan.Price, plan.PriceUSD)
 
 	case "await_receipt":
 		fileID := ""
@@ -405,7 +417,11 @@ func (b *Bot) showPlansForPurchase(ctx context.Context, uid int64) {
 		if p.VolumeGB > 0 {
 			vol = fmt.Sprintf("%d GB", p.VolumeGB)
 		}
-		label := fmt.Sprintf("%s | %s | %d ماه | %d تومان", p.Title, vol, p.Months, p.Price)
+		days := p.DurationDays
+		if days <= 0 {
+			days = p.Months * 30
+		}
+		label := fmt.Sprintf("%s | %s | %d روز | %d تومان", p.Title, vol, days, p.Price)
 		rows = append(rows, []tgbotapi.InlineKeyboardButton{
 			tgbotapi.NewInlineKeyboardButtonData(label, fmt.Sprintf("buy:plan:%d", p.ID)),
 		})
@@ -430,15 +446,110 @@ func (b *Bot) startPurchase(ctx context.Context, uid, planID int64) {
 	b.sendText(uid, fmt.Sprintf("پلن انتخابی: %s\nلطفاً یک نام کاربری انگلیسی (بدون فاصله، ۳ تا ۳۲ کاراکتر) وارد کنید:", plan.Title))
 }
 
+func (b *Bot) showPaymentOptions(uid, orderID, priceToman int64, priceUSD float64) {
+	if b.oxapay.Enabled() && (priceUSD > 0 || b.cfg.DollarRateToman > 0) {
+		usd := priceUSD
+		if usd <= 0 && b.cfg.DollarRateToman > 0 {
+			usd = float64(priceToman) / float64(b.cfg.DollarRateToman)
+		}
+		text := fmt.Sprintf(
+			"سفارش #%d ثبت شد.\nمبلغ: %d تومان (معادل %.2f دلار)\nروش پرداخت را انتخاب کنید:",
+			orderID, priceToman, usd,
+		)
+		kb := tgbotapi.NewInlineKeyboardMarkup(
+			[]tgbotapi.InlineKeyboardButton{
+				tgbotapi.NewInlineKeyboardButtonData("💳 کارت‌به‌کارت", fmt.Sprintf("pay:card:%d", orderID)),
+				tgbotapi.NewInlineKeyboardButtonData("🪙 رمزارز (OxaPay)", fmt.Sprintf("pay:oxapay:%d", orderID)),
+			},
+		)
+		m := tgbotapi.NewMessage(uid, text)
+		m.ReplyMarkup = kb
+		_, _ = b.api.Send(m)
+		return
+	}
+	b.sendPaymentInstructions(uid, orderID, priceToman)
+}
+
+func (b *Bot) selectCardPayment(ctx context.Context, uid, orderID int64) {
+	o, err := b.store.GetOrder(ctx, orderID)
+	if err != nil || o.TelegramID != uid {
+		b.sendText(uid, "سفارش یافت نشد.")
+		return
+	}
+	sess := b.getSession(uid)
+	sess.orderID = orderID
+	sess.step = "await_receipt"
+	b.sendPaymentInstructions(uid, orderID, o.Price)
+}
+
+func (b *Bot) startOxaPayPayment(ctx context.Context, uid, orderID int64) {
+	o, err := b.store.GetOrder(ctx, orderID)
+	if err != nil || o.TelegramID != uid {
+		b.sendText(uid, "سفارش یافت نشد.")
+		return
+	}
+	usd := o.PriceUSD
+	if usd <= 0 && b.cfg.DollarRateToman > 0 {
+		usd = float64(o.Price) / float64(b.cfg.DollarRateToman)
+	}
+	if usd <= 0 {
+		b.sendText(uid, "مبلغ دلاری برای این سفارش تنظیم نشده است.")
+		return
+	}
+	inv, err := b.oxapay.CreateInvoice(ctx, usd, fmt.Sprintf("order-%d", o.ID), fmt.Sprintf("VPN %s", o.Username))
+	if err != nil {
+		b.sendText(uid, "خطا در ایجاد فاکتور OxaPay: "+err.Error())
+		return
+	}
+	_ = b.store.SetOxaPayTrackID(ctx, o.ID, inv.TrackID)
+	b.clearSession(uid)
+	m := tgbotapi.NewMessage(uid, fmt.Sprintf("فاکتور رمزارزی سفارش #%d آماده است (مبلغ: %.2f دلار):\n%s\n\nپس از پرداخت، دکمه زیر را بزنید:", o.ID, usd, inv.PayLink))
+	m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup([]tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("✅ بررسی و تحویل آنی", fmt.Sprintf("pay:oxacheck:%d", o.ID)),
+	})
+	_, _ = b.api.Send(m)
+}
+
+func (b *Bot) checkOxaPayPayment(ctx context.Context, uid, orderID int64) {
+	o, err := b.store.GetOrder(ctx, orderID)
+	if err != nil || o.TelegramID != uid {
+		b.sendText(uid, "سفارش یافت نشد.")
+		return
+	}
+	if o.Status == "paid" {
+		b.sendText(uid, "این سفارش قبلاً تأیید و تحویل شده است.")
+		return
+	}
+	if o.OxaPayTrackID == "" {
+		b.sendText(uid, "فاکتور OxaPay برای این سفارش ثبت نشده است.")
+		return
+	}
+	status, err := b.oxapay.Inquiry(ctx, o.OxaPayTrackID)
+	if err != nil {
+		b.sendText(uid, "خطا در استعلام پرداخت: "+err.Error())
+		return
+	}
+	if !strings.EqualFold(status, "Paid") {
+		b.sendText(uid, fmt.Sprintf("وضعیت فعلی پرداخت: %s\nلطفاً پس از تکمیل تراکنش دوباره بررسی کنید.", status))
+		return
+	}
+	_ = b.store.SetOrderStatus(ctx, o.ID, "review")
+	b.approveOrder(ctx, uid, o.ID)
+}
+
 func (b *Bot) sendPaymentInstructions(uid, orderID, price int64) {
 	card := b.cfg.CardNumber
 	if card == "" {
 		card = "تنظیم نشده (با پشتیبانی هماهنگ کنید)"
 	}
+	bank := b.cfg.CardBankName
+	if bank != "" {
+		bank = " (" + bank + ")"
+	}
 	holder := b.cfg.CardholderName
 	text := fmt.Sprintf(
-		"سفارش #%d ثبت شد.\nمبلغ قابل پرداخت: %d تومان\nشماره کارت: %s\nبه نام: %s\n\n%s",
-		orderID, price, card, holder, b.cfg.PaymentInstructions,
+		"سفارش #%d ثبت شد.\nمبلغ قابل پرداخت: %d تومان\nشماره کارت%s: %s\nبه نام: %s\n\n%s",
+		orderID, price, bank, card, holder, b.cfg.PaymentInstructions,
 	)
 	b.sendText(uid, text)
 }
@@ -485,7 +596,11 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 			b.sendText(adminID, "اکانت مبدا یافت نشد.")
 			return
 		}
-		newExp, err := service.RenewPanelAccount(ctx, b.panel, acc.InboundID, acc.Protocol, acc.PanelIdentity, acc.ExpiryMS, o.Months, o.VolumeGB)
+		days := o.DurationDays
+		if days <= 0 {
+			days = o.Months * 30
+		}
+		newExp, err := service.RenewPanelAccount(ctx, b.panel, acc.InboundID, acc.Protocol, acc.PanelIdentity, acc.ExpiryMS, days, o.VolumeGB)
 		if err != nil {
 			_ = b.store.SetOrderStatus(ctx, o.ID, "failed")
 			b.sendText(adminID, "خطا در تمدید در پنل 3x-ui: "+err.Error())
@@ -498,7 +613,11 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 		return
 	}
 
-	created, err := service.CreatePanelAccount(ctx, b.panel, o.Protocol, o.InboundID, o.Username, o.TelegramID, o.VolumeGB, o.Months, false)
+	days := o.DurationDays
+	if days <= 0 {
+		days = o.Months * 30
+	}
+	created, err := service.CreatePanelAccountWithOptions(ctx, b.panel, o.Protocol, o.InboundID, o.Username, o.TelegramID, o.VolumeGB, days, o.LimitIP, false)
 	if err != nil {
 		_ = b.store.SetOrderStatus(ctx, o.ID, "failed")
 		b.sendText(adminID, "خطا در ساخت اکانت در پنل 3x-ui: "+err.Error())
@@ -690,7 +809,7 @@ func (b *Bot) createRenewalOrder(ctx context.Context, uid, accountID, planID int
 	sess := b.getSession(uid)
 	sess.orderID = oid
 	sess.step = "await_receipt"
-	b.sendPaymentInstructions(uid, oid, p.Price)
+	b.showPaymentOptions(uid, oid, p.Price, p.PriceUSD)
 }
 
 func (b *Bot) showAdminStats(ctx context.Context, uid int64) {
