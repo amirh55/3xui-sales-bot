@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -796,7 +797,7 @@ func (b *Bot) showPaymentOptions(ctx context.Context, uid, orderID, priceToman i
 	if bal, _ := b.store.GetWalletBalance(ctx, uid); bal >= priceToman && priceToman > 0 {
 		extraRow = append(extraRow, tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("👛 پرداخت با کیف پول (%d ت)", bal), fmt.Sprintf("pay:wallet:%d", orderID)))
 	}
-	if starsEnabled, _ := b.store.GetSetting(ctx, "stars_enabled"); starsEnabled == "true" {
+	if starsEnabled, _ := b.store.GetSetting(ctx, "stars_enabled"); starsEnabled == "true" && priceUSD > 0 {
 		extraRow = append(extraRow, tgbotapi.NewInlineKeyboardButtonData("⭐ Telegram Stars", fmt.Sprintf("pay:stars:%d", orderID)))
 	}
 	if len(extraRow) > 0 {
@@ -883,12 +884,16 @@ func (b *Bot) startStarsPayment(ctx context.Context, uid, orderID int64) {
 		b.sendText(uid, "سفارش یافت نشد.")
 		return
 	}
-	starsRateStr, _ := b.store.GetSetting(ctx, "stars_rate_toman")
-	starsRate, _ := strconv.ParseInt(starsRateStr, 10, 64)
-	if starsRate <= 0 {
-		starsRate = 2000
+	if o.PriceUSD <= 0 {
+		b.sendText(uid, "مبلغ دلاری برای این پلن تنظیم نشده است.")
+		return
 	}
-	stars := int((o.Price + starsRate - 1) / starsRate)
+	starsPerUSDStr, _ := b.store.GetSetting(ctx, "stars_per_usd")
+	starsPerUSD, _ := strconv.ParseFloat(strings.TrimSpace(starsPerUSDStr), 64)
+	if starsPerUSD <= 0 {
+		starsPerUSD = 77
+	}
+	stars := int(math.Ceil(o.PriceUSD * starsPerUSD))
 	if stars < 1 {
 		stars = 1
 	}

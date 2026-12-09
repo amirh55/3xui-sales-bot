@@ -779,7 +779,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"oxapay_sandbox":        boolFormStr(r.FormValue("oxapay_sandbox") == "on"),
 			"oxapay_fee_by_payer":   boolFormStr(r.FormValue("oxapay_fee_by_payer") == "on"),
 			"stars_enabled":         boolFormStr(r.FormValue("stars_enabled") == "on"),
-			"stars_rate_toman":      strings.TrimSpace(r.FormValue("stars_rate_toman")),
+			"stars_per_usd":         strings.TrimSpace(r.FormValue("stars_per_usd")),
 			"referral_reward_toman": strings.TrimSpace(r.FormValue("referral_reward_toman")),
 			"tutorial_text":         strings.TrimSpace(r.FormValue("tutorial_text")),
 		}
@@ -809,7 +809,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	eff := s.effectiveConfig(r.Context())
 	testInboundID, _ := s.store.GetSetting(r.Context(), "test_inbound_id")
 	starsEnabled, _ := s.store.GetSetting(r.Context(), "stars_enabled")
-	starsRate, _ := s.store.GetSetting(r.Context(), "stars_rate_toman")
+	starsPerUSD, _ := s.store.GetSetting(r.Context(), "stars_per_usd")
+	if starsPerUSD == "" {
+		starsPerUSD = "77"
+	}
 	refReward, _ := s.store.GetSetting(r.Context(), "referral_reward_toman")
 	tutorialText, _ := s.store.GetSetting(r.Context(), "tutorial_text")
 	zp, _ := s.store.GetGatewayConfig(r.Context(), "zarinpal")
@@ -836,7 +839,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		"OxaMask":       oxaMask,
 		"TestInboundID": testInboundID,
 		"StarsEnabled":  starsEnabled == "true",
-		"StarsRate":     starsRate,
+		"StarsPerUSD":   starsPerUSD,
 		"RefReward":     refReward,
 		"TutorialText":  tutorialText,
 		"ZarinPal":      zp,
@@ -1283,8 +1286,8 @@ function toggleAllInbounds(checked) {
         <label class="check-row"><input type="checkbox" name="zibal_sandbox" {{if .Zibal.Sandbox}}checked{{end}}> Sandbox زیبال</label>
       </div>
       <div class="field">
-        <label>نرخ هر Telegram Star (تومان)</label>
-        <input name="stars_rate_toman" type="number" min="0" value="{{.StarsRate}}">
+        <label>تعداد Telegram Stars به ازای هر ۱ دلار (پیش‌فرض 77)</label>
+        <input name="stars_per_usd" type="number" min="1" step="0.1" value="{{.StarsPerUSD}}">
         <label class="check-row"><input type="checkbox" name="stars_enabled" {{if .StarsEnabled}}checked{{end}}> فعال‌سازی پرداخت با Stars</label>
       </div>
       <div class="field">
