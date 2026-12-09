@@ -104,21 +104,6 @@ type StaffAdmin struct {
 }
 
 func (s *Store) migrateFeatures(ctx context.Context) error {
-	alters := []string{
-		`ALTER TABLE users ADD COLUMN wallet_balance INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN referred_by INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE plans ADD COLUMN inbound_ids TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE orders ADD COLUMN inbound_ids TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE orders ADD COLUMN discount_code TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE orders ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'card'`,
-		`ALTER TABLE orders ADD COLUMN followup_sent INTEGER NOT NULL DEFAULT 0`,
-	}
-	for _, q := range alters {
-		_, _ = s.db.ExecContext(ctx, q)
-	}
-
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS discount_codes (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -227,6 +212,22 @@ func (s *Store) migrateFeatures(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
+	}
+	alters := []string{
+		`ALTER TABLE users ADD COLUMN wallet_balance INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN gift_balance INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN referred_by INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE wallet_transactions ADD COLUMN tx_type TEXT NOT NULL DEFAULT 'general'`,
+		`ALTER TABLE plans ADD COLUMN inbound_ids TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE orders ADD COLUMN inbound_ids TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE orders ADD COLUMN discount_code TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE orders ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'card'`,
+		`ALTER TABLE orders ADD COLUMN followup_sent INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, q := range alters {
+		_, _ = s.db.ExecContext(ctx, q)
 	}
 	return nil
 }
@@ -429,13 +430,28 @@ func (s *Store) SetReferredByIfNew(ctx context.Context, telegramID, referrerID i
 	return err
 }
 
-func (s *Store) GetWalletBalance(ctx context.Context, telegramID int64) (int64, error) {
-	var bal int64
-	err := s.db.QueryRowContext(ctx, `SELECT wallet_balance FROM users WHERE telegram_id = ?`, telegramID).Scan(&bal)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+type WalletSummary struct {
+	WithdrawableBalance int64
+	GiftBalance         int64
+	TotalBalance        int64
+	InvitedCount        int
+}
+
+func (s *Store) GetWalletSummary(ctx context.Context, telegramID int64) (WalletSummary, error) {
+	var ws WalletSummary
+	err := s.db.QueryRowContext(ctx, `SELECT wallet_balance, gift_balance FROM users WHERE telegram_id = ?`, telegramID).
+		Scan(&ws.WithdrawableBalance, &ws.GiftBalance)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ws, err
 	}
-	return bal, err
+	ws.TotalBalance = ws.WithdrawableBalance + ws.GiftBalance
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM users WHERE referred_by = ?`, telegramID).Scan(&ws.InvitedCount)
+	return ws, nil
+}
+
+func (s *Store) GetWalletBalance(ctx context.Context, telegramID int64) (int64, error) {
+	ws, err := s.GetWalletSummary(ctx, telegramID)
+	return ws.TotalBalance, err
 }
 
 func (s *Store) CreditWallet(ctx context.Context, telegramID int64, amount int64, reason string) error {
@@ -447,7 +463,7 @@ func (s *Store) CreditWallet(ctx context.Context, telegramID int64, amount int64
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET wallet_balance = wallet_balance + ? WHERE telegram_id = ?`, amount, telegramID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO wallet_transactions (telegram_id, amount, reason) VALUES (?, ?, ?)`, telegramID, amount, reason); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO wallet_transactions (telegram_id, amount, tx_type, reason) VALUES (?, ?, 'topup', ?)`, telegramID, amount, reason); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -459,15 +475,26 @@ func (s *Store) DebitWalletForOrder(ctx context.Context, telegramID, orderID, am
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE users SET wallet_balance = wallet_balance - ? WHERE telegram_id = ? AND wallet_balance >= ?`, amount, telegramID, amount)
-	if err != nil {
-		return err
+
+	var withdrawable, gift int64
+	if err := tx.QueryRowContext(ctx, `SELECT wallet_balance, gift_balance FROM users WHERE telegram_id = ?`, telegramID).Scan(&withdrawable, &gift); err != nil {
+		return errors.New("کاربر یافت نشد")
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	if withdrawable+gift < amount {
 		return errors.New("موجودی کیف پول کافی نیست")
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO wallet_transactions (telegram_id, amount, reason) VALUES (?, ?, ?)`, telegramID, -amount, fmt.Sprintf("پرداخت سفارش #%d", orderID)); err != nil {
+
+	// Deduct non-withdrawable gift balance first, then withdrawable wallet_balance
+	fromGift := min(gift, amount)
+	fromWallet := amount - fromGift
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE users SET gift_balance = gift_balance - ?, wallet_balance = wallet_balance - ?
+		WHERE telegram_id = ? AND gift_balance >= ? AND wallet_balance >= ?
+	`, fromGift, fromWallet, telegramID, fromGift, fromWallet); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO wallet_transactions (telegram_id, amount, tx_type, reason) VALUES (?, ?, 'purchase_debit', ?)`, telegramID, -amount, fmt.Sprintf("پرداخت سفارش #%d (هدیه: %d | نقدی: %d)", orderID, fromGift, fromWallet)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE orders SET payment_method = 'wallet', status = 'review' WHERE id = ?`, orderID); err != nil {
@@ -476,33 +503,63 @@ func (s *Store) DebitWalletForOrder(ctx context.Context, telegramID, orderID, am
 	return tx.Commit()
 }
 
-func (s *Store) RewardReferrerIfEligible(ctx context.Context, buyerID int64, rewardAmount int64) (int64, error) {
-	if rewardAmount <= 0 {
-		return 0, nil
-	}
+type ReferralPayout struct {
+	ReferrerID int64
+	GiftAdded  int64
+	CommAdded  int64
+}
+
+// ProcessReferralForPlanPurchase grants:
+// 1. One-time 200,000 Toman non-withdrawable gift_balance on buyer's first paid plan order
+// 2. 10% commission of paid price to direct referrer's wallet_balance on EVERY plan order (single-level, non-MLM).
+func (s *Store) ProcessReferralForPlanPurchase(ctx context.Context, buyerID int64, orderID int64, paidPriceToman int64, giftAmount int64, commPercent int) (*ReferralPayout, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
+
 	var refID int64
 	var rewarded int
 	if err := tx.QueryRowContext(ctx, `SELECT referred_by, referral_rewarded FROM users WHERE telegram_id = ?`, buyerID).Scan(&refID, &rewarded); err != nil {
-		return 0, nil
+		return nil, nil
 	}
-	if refID <= 0 || rewarded != 0 {
-		return 0, nil
+	if refID <= 0 || refID == buyerID {
+		return nil, nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE users SET referral_rewarded = 1 WHERE telegram_id = ?`, buyerID); err != nil {
-		return 0, err
+
+	out := &ReferralPayout{ReferrerID: refID}
+
+	if rewarded == 0 && giftAmount > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET referral_rewarded = 1 WHERE telegram_id = ?`, buyerID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET gift_balance = gift_balance + ? WHERE telegram_id = ?`, giftAmount, refID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO wallet_transactions (telegram_id, amount, tx_type, reason) VALUES (?, ?, 'gift_referral', ?)`, refID, giftAmount, fmt.Sprintf("هدیه غیرقابل برداشت دعوت کاربر %d", buyerID)); err != nil {
+			return nil, err
+		}
+		out.GiftAdded = giftAmount
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE users SET wallet_balance = wallet_balance + ? WHERE telegram_id = ?`, rewardAmount, refID); err != nil {
-		return 0, err
+
+	if commPercent > 0 && paidPriceToman > 0 {
+		comm := paidPriceToman * int64(commPercent) / 100
+		if comm > 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET wallet_balance = wallet_balance + ? WHERE telegram_id = ?`, comm, refID); err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO wallet_transactions (telegram_id, amount, tx_type, reason) VALUES (?, ?, 'commission_10pct', ?)`, refID, comm, fmt.Sprintf("پورسانت %d%% سفارش #%d کاربر %d", commPercent, orderID, buyerID)); err != nil {
+				return nil, err
+			}
+			out.CommAdded = comm
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO wallet_transactions (telegram_id, amount, reason) VALUES (?, ?, ?)`, refID, rewardAmount, fmt.Sprintf("پاداش دعوت کاربر %d", buyerID)); err != nil {
-		return 0, err
+
+	if out.GiftAdded == 0 && out.CommAdded == 0 {
+		return nil, nil
 	}
-	return refID, tx.Commit()
+	return out, tx.Commit()
 }
 
 // --- Renewal Reminders & Payment Followups ---

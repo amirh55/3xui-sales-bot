@@ -122,7 +122,16 @@ func (b *Bot) handleUpdate(ctx context.Context, upd tgbotapi.Update) {
 	msg := upd.Message
 	uid := msg.From.ID
 	fullName := strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
-	_ = b.store.UpsertUser(ctx, uid, msg.From.UserName, fullName)
+
+	var refID int64
+	if msg.IsCommand() && msg.Command() == "start" {
+		if arg := strings.TrimSpace(msg.CommandArguments()); arg != "" {
+			if parsed, err := strconv.ParseInt(strings.TrimPrefix(arg, "ref_"), 10, 64); err == nil {
+				refID = parsed
+			}
+		}
+	}
+	_ = b.store.UpsertUserWithRef(ctx, uid, msg.From.UserName, fullName, refID)
 
 	if msg.SuccessfulPayment != nil {
 		b.handleStarsSuccess(ctx, uid, msg.SuccessfulPayment.InvoicePayload)
@@ -133,11 +142,6 @@ func (b *Bot) handleUpdate(ctx context.Context, upd tgbotapi.Update) {
 		switch msg.Command() {
 		case "start":
 			b.clearSession(uid)
-			if arg := strings.TrimSpace(msg.CommandArguments()); arg != "" {
-				if refID, err := strconv.ParseInt(strings.TrimPrefix(arg, "ref_"), 10, 64); err == nil {
-					_ = b.store.SetReferredByIfNew(ctx, uid, refID)
-				}
-			}
 			firstName := strings.TrimSpace(msg.From.FirstName)
 			if firstName == "" {
 				firstName = "کاربر"
@@ -1051,12 +1055,17 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 	}
 	_ = b.store.SetOrderStatus(ctx, o.ID, "paid")
 
-	// Referral reward if configured
-	if rewStr, _ := b.store.GetSetting(ctx, "referral_reward_toman"); rewStr != "" {
-		if rew, err := strconv.ParseInt(rewStr, 10, 64); err == nil && rew > 0 {
-			if refID, _ := b.store.RewardReferrerIfEligible(ctx, o.TelegramID, rew); refID > 0 {
-				b.sendText(refID, fmt.Sprintf("🎉 پاداش دعوت: مبلغ %d تومان به کیف پول شما اضافه شد!", rew))
-			}
+	// Single-level referral reward (200,000 Toman non-withdrawable gift on first plan purchase + 10% commission on every plan purchase)
+	if payout, _ := b.store.ProcessReferralForPlanPurchase(ctx, o.TelegramID, o.ID, o.Price, 200000, 10); payout != nil {
+		var parts []string
+		if payout.GiftAdded > 0 {
+			parts = append(parts, fmt.Sprintf("🎁 %d تومان شارژ هدیه غیرقابل برداشت", payout.GiftAdded))
+		}
+		if payout.CommAdded > 0 {
+			parts = append(parts, fmt.Sprintf("💵 %d تومان پورسانت ۱۰٪ (قابل برداشت)", payout.CommAdded))
+		}
+		if len(parts) > 0 {
+			b.sendText(payout.ReferrerID, "🎉 پاداش دعوت شما ثبت شد:\n"+strings.Join(parts, "\n"))
 		}
 	}
 
@@ -1231,14 +1240,18 @@ func (b *Bot) createRenewalOrder(ctx context.Context, uid, accountID, planID int
 }
 
 func (b *Bot) showWalletAndReferral(ctx context.Context, uid int64) {
-	bal, _ := b.store.GetWalletBalance(ctx, uid)
+	ws, _ := b.store.GetWalletSummary(ctx, uid)
 	botUser := b.api.Self.UserName
 	refLink := fmt.Sprintf("https://t.me/%s?start=ref_%d", botUser, uid)
-	rewStr, _ := b.store.GetSetting(ctx, "referral_reward_toman")
-	text := fmt.Sprintf("👛 موجودی کیف پول شما: %d تومان\n\n🔗 لینک دعوت اختصاصی شما:\n%s", bal, refLink)
-	if rewStr != "" && rewStr != "0" {
-		text += fmt.Sprintf("\n\nبا اولین خرید موفق هر دوست، %s تومان به کیف پول شما اضافه می‌شود.", rewStr)
-	}
+	text := fmt.Sprintf(
+		"👛 موجودی کل کیف پول: %d تومان\n"+
+			"💵 موجودی قابل برداشت (کمیسیون ۱۰٪): %d تومان\n"+
+			"🎁 شارژ هدیه دعوت (فقط برای خرید): %d تومان\n"+
+			"👥 کاربران دعوت‌شده توسط شما: %d نفر\n\n"+
+			"🔥 با دعوت هر نفر **۲۰۰,۰۰۰ تومان** شارژ هدیه دریافت کنید + **۱۰ درصد** از پرداختی‌های آینده آن کاربر!\n\n"+
+			"🔗 لینک دعوت اختصاصی شما:\n%s",
+		ws.TotalBalance, ws.WithdrawableBalance, ws.GiftBalance, ws.InvitedCount, refLink,
+	)
 	b.sendText(uid, text)
 }
 

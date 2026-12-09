@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -40,7 +41,8 @@ func main() {
 		log.Fatalf("telegram bot init error: %v", err)
 	}
 
-	worker.Start(ctx, st, cfg.BackupDir, tgBot)
+	receiptsDir := filepath.Join(filepath.Dir(cfg.DatabasePath), "receipts")
+	worker.Start(ctx, st, cfg.BackupDir, receiptsDir, tgBot)
 
 	webSrv := web.NewServer(cfg, st, panel, tgBot)
 	srv := &http.Server{

@@ -113,6 +113,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/support/reply", s.requirePerm("support", s.handleSupportReply))
 	mux.HandleFunc("/support/close", s.requirePerm("support", s.handleSupportClose))
 	mux.HandleFunc("/support/macro", s.requirePerm("support", s.handleMacroCreate))
+	mux.HandleFunc("/messaging", s.requirePerm("support", s.handleMessaging))
+	mux.HandleFunc("/messaging/direct", s.requirePerm("support", s.handleMessagingDirect))
+	mux.HandleFunc("/messaging/broadcast", s.requirePerm("support", s.handleMessagingBroadcast))
 	mux.HandleFunc("/users", s.requirePerm("users", s.handleUsers))
 	mux.HandleFunc("/staff", s.requirePerm("staff", s.handleStaff))
 	mux.HandleFunc("/staff/create", s.requirePerm("staff", s.handleStaffCreate))
@@ -403,6 +406,7 @@ func (s *Server) handleOrderApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.SetOrderStatus(r.Context(), o.ID, "paid")
+	s.rewardReferral(r.Context(), o)
 
 	if s.notifier != nil {
 		s.notifier.NotifyProvisioned(o.TelegramID, res)
@@ -689,6 +693,72 @@ func (s *Server) handlePlanDelete(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/plans?msg=پلن+حذف+شد", http.StatusSeeOther)
 }
 
+func (s *Server) rewardReferral(ctx context.Context, o *store.Order) {
+	if payout, _ := s.store.ProcessReferralForPlanPurchase(ctx, o.TelegramID, o.ID, o.Price, 200000, 10); payout != nil && s.notifier != nil {
+		var parts []string
+		if payout.GiftAdded > 0 {
+			parts = append(parts, fmt.Sprintf("🎁 %d تومان شارژ هدیه غیرقابل برداشت", payout.GiftAdded))
+		}
+		if payout.CommAdded > 0 {
+			parts = append(parts, fmt.Sprintf("💵 %d تومان پورسانت ۱۰٪ (قابل برداشت)", payout.CommAdded))
+		}
+		if len(parts) > 0 {
+			s.notifier.NotifyUser(payout.ReferrerID, "🎉 پاداش دعوت شما ثبت شد:\n"+strings.Join(parts, "\n"))
+		}
+	}
+}
+
+func (s *Server) handleMessaging(w http.ResponseWriter, r *http.Request) {
+	tickets, _ := s.store.ListSupportTickets(r.Context())
+	var selected *store.SupportTicket
+	var msgs []store.SupportMessage
+	if tid, err := strconv.ParseInt(r.URL.Query().Get("ticket"), 10, 64); err == nil && tid > 0 {
+		selected, msgs, _ = s.store.GetSupportTicket(r.Context(), tid)
+	}
+	s.renderPage(w, r, "messaging", map[string]any{
+		"Tickets":  tickets,
+		"Selected": selected,
+		"Messages": msgs,
+		"Flash":    r.URL.Query().Get("msg"),
+	})
+}
+
+func (s *Server) handleMessagingDirect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/messaging", http.StatusSeeOther)
+		return
+	}
+	targetID, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("telegram_id")), 10, 64)
+	msg := strings.TrimSpace(r.FormValue("message"))
+	if err != nil || targetID <= 0 || msg == "" {
+		http.Redirect(w, r, "/messaging?msg="+url.QueryEscape("آیدی تلگرام یا متن پیام نامعتبر است"), http.StatusSeeOther)
+		return
+	}
+	if s.notifier != nil {
+		s.notifier.NotifyUser(targetID, msg)
+	}
+	http.Redirect(w, r, "/messaging?msg="+url.QueryEscape(fmt.Sprintf("پیام به کاربر %d ارسال شد", targetID)), http.StatusSeeOther)
+}
+
+func (s *Server) handleMessagingBroadcast(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/messaging", http.StatusSeeOther)
+		return
+	}
+	msg := strings.TrimSpace(r.FormValue("message"))
+	if msg == "" {
+		http.Redirect(w, r, "/messaging?msg="+url.QueryEscape("متن پیام همگانی خالی است"), http.StatusSeeOther)
+		return
+	}
+	ids, _ := s.store.AllUserIDs(r.Context())
+	if s.notifier != nil {
+		for _, id := range ids {
+			s.notifier.NotifyUser(id, msg)
+		}
+	}
+	http.Redirect(w, r, "/messaging?msg="+url.QueryEscape(fmt.Sprintf("پیام همگانی به %d کاربر ارسال شد", len(ids))), http.StatusSeeOther)
+}
+
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	users, _ := s.store.ListUsers(r.Context(), 200)
 	s.renderPage(w, r, "users", map[string]any{
@@ -839,6 +909,7 @@ const templatesHTML = `
     <a href="/discounts" class="{{if eq .Active "discounts"}}active{{end}}">تخفیف‌ها</a>
     <a href="/resellers" class="{{if eq .Active "resellers"}}active{{end}}">نمایندگان</a>
     <a href="/support" class="{{if eq .Active "support"}}active{{end}}">پشتیبانی</a>
+    <a href="/messaging" class="{{if eq .Active "messaging"}}active{{end}}">پیام‌رسانی</a>
     <a href="/users" class="{{if eq .Active "users"}}active{{end}}">کاربران</a>
     <a href="/staff" class="{{if eq .Active "staff"}}active{{end}}">کارمندان و بکاپ</a>
     <a href="/settings" class="{{if eq .Active "settings"}}active{{end}}">تنظیمات</a>
@@ -1279,6 +1350,59 @@ function filterInbounds(q) {
   });
 }
 </script>
+{{template "foot" .}}{{end}}
+
+{{define "messaging"}}{{template "head" .}}
+{{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
+<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
+  <div class="card">
+    <h3 style="margin-top:0">📩 ارسال پیام تکی با آیدی تلگرام</h3>
+    <form method="post" action="/messaging/direct">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <div class="field"><label>آیدی عددی تلگرام کاربر</label><input name="telegram_id" type="number" required></div>
+      <div class="field" style="margin-top:10px"><label>متن پیام</label><textarea name="message" rows="3" required></textarea></div>
+      <div style="margin-top:10px"><button class="btn" type="submit">ارسال به کاربر</button></div>
+    </form>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">📢 ارسال پیام همگانی</h3>
+    <form method="post" action="/messaging/broadcast">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <div class="field"><label>متن پیام برای تمام کاربران ربات</label><textarea name="message" rows="5" required></textarea></div>
+      <div style="margin-top:10px"><button class="btn btn-warn" type="submit">ارسال همگانی</button></div>
+    </form>
+  </div>
+</div>
+
+{{if .Selected}}
+<div class="card">
+  <h3 style="margin-top:0">💬 چت پشتیبانی — تیکت #{{.Selected.ID}} (کاربر {{.Selected.TelegramID}})</h3>
+  {{range .Messages}}
+    <div style="padding:8px 12px;margin-bottom:8px;border-radius:8px;background:{{if eq .SenderRole "admin"}}#0ea5e922{{else}}#0f172a{{end}}">
+      <div class="muted">{{.SenderRole}} • {{.CreatedAt}}</div>
+      <div>{{.Message}}</div>
+    </div>
+  {{end}}
+  <form method="post" action="/support/reply" style="margin-top:10px">
+    <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="id" value="{{.Selected.ID}}">
+    <div class="field"><label>پاسخ مستقیم به کاربر</label><textarea name="message" rows="3" required></textarea></div>
+    <div style="margin-top:10px"><button class="btn btn-ok" type="submit">ارسال پاسخ</button></div>
+  </form>
+</div>
+{{end}}
+
+<h3>درخواست‌های پشتیبانی (چت)</h3>
+<table>
+  <thead><tr><th>#</th><th>کاربر</th><th>موضوع</th><th>وضعیت</th><th>آخرین بروزرسانی</th><th>عملیات</th></tr></thead>
+  <tbody>
+  {{range .Tickets}}
+    <tr>
+      <td>{{.ID}}</td><td>{{.TelegramID}}</td><td>{{.Subject}}</td><td><span class="badge">{{.Status}}</span></td><td>{{.UpdatedAt}}</td>
+      <td><div class="actions"><a class="btn btn-sm" href="/messaging?ticket={{.ID}}">باز کردن چت</a></div></td>
+    </tr>
+  {{else}}<tr><td colspan="6" class="muted">درخواست پشتیبانی وجود ندارد.</td></tr>{{end}}
+  </tbody>
+</table>
 {{template "foot" .}}{{end}}
 
 {{define "discounts"}}{{template "head" .}}

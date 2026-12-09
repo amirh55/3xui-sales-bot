@@ -209,15 +209,23 @@ func (s *Store) seedPlans(ctx context.Context, defaults []config.DefaultPlan) er
 	return nil
 }
 
-func (s *Store) UpsertUser(ctx context.Context, telegramID int64, username, fullName string) error {
+func (s *Store) UpsertUserWithRef(ctx context.Context, telegramID int64, username, fullName string, referrerID int64) error {
+	if referrerID == telegramID || referrerID < 0 {
+		referrerID = 0
+	}
+	// Only set referred_by on initial INSERT (first /start ever). Existing users never get a referrer.
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO users (telegram_id, username, full_name)
-		VALUES (?, ?, ?)
+		INSERT INTO users (telegram_id, username, full_name, referred_by)
+		VALUES (?, ?, ?, ?)
 		ON CONFLICT(telegram_id) DO UPDATE SET
 			username = excluded.username,
 			full_name = excluded.full_name
-	`, telegramID, username, fullName)
+	`, telegramID, username, fullName, referrerID)
 	return err
+}
+
+func (s *Store) UpsertUser(ctx context.Context, telegramID int64, username, fullName string) error {
+	return s.UpsertUserWithRef(ctx, telegramID, username, fullName, 0)
 }
 
 func (s *Store) HasClaimedTrial(ctx context.Context, telegramID int64) (bool, error) {

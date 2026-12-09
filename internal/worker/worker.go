@@ -15,24 +15,24 @@ type Notifier interface {
 	NotifyUser(chatID int64, text string)
 }
 
-func Start(ctx context.Context, st *store.Store, backupDir string, notifier Notifier) {
+func Start(ctx context.Context, st *store.Store, backupDir, receiptsDir string, notifier Notifier) {
 	ticker := time.NewTicker(10 * time.Minute)
 	go func() {
 		defer ticker.Stop()
-		runCycle(ctx, st, backupDir, notifier)
+		runCycle(ctx, st, backupDir, receiptsDir, notifier)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				runCycle(ctx, st, backupDir, notifier)
+				runCycle(ctx, st, backupDir, receiptsDir, notifier)
 			}
 		}
 	}()
 }
 
-func runCycle(ctx context.Context, st *store.Store, backupDir string, notifier Notifier) {
-	// 1. Renewal Reminders
+func runCycle(ctx context.Context, st *store.Store, backupDir, receiptsDir string, notifier Notifier) {
+	// 1. Renewal Reminders & Payment Follow-ups
 	if notifier != nil {
 		due, err := st.DueRenewalAccounts(ctx, time.Now().UTC().UnixMilli())
 		if err == nil {
@@ -49,7 +49,6 @@ func runCycle(ctx context.Context, st *store.Store, backupDir string, notifier N
 			}
 		}
 
-		// 2. Payment Follow-ups
 		followups, err := st.DuePaymentFollowups(ctx)
 		if err == nil {
 			for _, o := range followups {
@@ -60,7 +59,7 @@ func runCycle(ctx context.Context, st *store.Store, backupDir string, notifier N
 		}
 	}
 
-	// 3. Daily SQLite Backup
+	// 2. Daily SQLite Backup
 	if backupDir != "" {
 		_ = os.MkdirAll(backupDir, 0o755)
 		dest := filepath.Join(backupDir, fmt.Sprintf("bot-%s.sqlite3", time.Now().Format("20060102")))
@@ -69,6 +68,22 @@ func runCycle(ctx context.Context, st *store.Store, backupDir string, notifier N
 				log.Printf("auto backup error: %v", err)
 			} else {
 				log.Printf("auto backup created: %s", dest)
+			}
+		}
+	}
+
+	// 3. Delete receipt images older than 30 days
+	if receiptsDir != "" {
+		entries, err := os.ReadDir(receiptsDir)
+		if err == nil {
+			cutoff := time.Now().Add(-30 * 24 * time.Hour)
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+					_ = os.Remove(filepath.Join(receiptsDir, e.Name()))
+				}
 			}
 		}
 	}
