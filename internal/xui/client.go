@@ -278,6 +278,47 @@ func (c *Client) ExistingUsernames(ctx context.Context, inboundIDs []int) (map[s
 	return names, nil
 }
 
+// UsernameExists checks panel-wide whether a client email already exists on 3x-ui.
+func (c *Client) UsernameExists(ctx context.Context, email string, inboundIDs []int) (bool, error) {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return false, nil
+	}
+
+	// 1. Newer 3x-ui (/panel/api/clients/get/{email})
+	if c.apiToken != "" || c.loggedIn {
+		resp, err := c.send(ctx, http.MethodGet, "/panel/api/clients/get/"+url.PathEscape(email), nil)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				var out apiResponse
+				if json.Unmarshal(raw, &out) == nil {
+					if out.Success && len(out.Obj) > 0 && string(out.Obj) != "null" {
+						return true, nil
+					}
+					return false, nil
+				}
+			}
+		}
+	}
+
+	// 2. Classic 3x-ui (/panel/api/inbounds/getClientTraffics/{email})
+	if res, err := c.doForm(ctx, http.MethodGet, "/panel/api/inbounds/getClientTraffics/"+url.PathEscape(email), nil); err == nil {
+		if len(res.Obj) > 0 && string(res.Obj) != "null" && res.Obj[0] == '{' {
+			return true, nil
+		}
+		return false, nil
+	}
+
+	// 3. Fallback: scan inbounds
+	names, err := c.ExistingUsernames(ctx, inboundIDs)
+	if err != nil {
+		return false, err
+	}
+	return names[strings.ToLower(email)], nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (*apiResponse, int, error) {
 	if c.apiToken == "" {
 		c.mu.Lock()

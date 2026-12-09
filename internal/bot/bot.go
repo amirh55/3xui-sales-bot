@@ -246,6 +246,8 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 	case strings.HasPrefix(data, "buy:dyn:"):
 		did, _ := strconv.ParseInt(strings.TrimPrefix(data, "buy:dyn:"), 10, 64)
 		b.startDynamicPurchase(ctx, uid, did)
+	case data == "buy:randuser":
+		b.handleRandomUsername(ctx, uid)
 	case data == "trial:claim":
 		b.handleTrial(ctx, uid)
 	case data == "account:list":
@@ -424,73 +426,15 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 		}
 		sess.customVolumeGB = vol
 		sess.step = "await_username"
-		b.sendText(uid, fmt.Sprintf("حجم انتخابی: %d GB (مبلغ: %d تومان)\nحالا یک نام کاربری انگلیسی (۳ تا ۳۲ کاراکتر) وارد کنید:", vol, int64(vol)*ds.PricePerGB))
+		b.promptUsername(uid, fmt.Sprintf("حجم انتخابی: %d GB (مبلغ: %d تومان)\nحالا یک نام کاربری انگلیسی (۳ تا ۳۲ کاراکتر) وارد کنید یا از نام کاربری رندوم استفاده کنید:", vol, int64(vol)*ds.PricePerGB))
 
 	case "await_username":
 		username := strings.TrimSpace(msg.Text)
 		if !usernameRe.MatchString(username) {
-			b.sendText(uid, "نام کاربری باید بین ۳ تا ۳۲ کاراکتر و فقط شامل حروف انگلیسی، عدد و `_` باشد. دوباره وارد کنید:")
+			b.promptUsername(uid, "نام کاربری باید بین ۳ تا ۳۲ کاراکتر و فقط شامل حروف انگلیسی، عدد و `_` باشد. دوباره وارد کنید:")
 			return
 		}
-		existsDB, err := b.store.UsernameExistsInDB(ctx, username)
-		if err != nil {
-			b.sendText(uid, "خطا در بررسی نام کاربری: "+err.Error())
-			return
-		}
-		if existsDB {
-			b.sendText(uid, "این نام کاربری قبلاً ثبت شده است. نام دیگری وارد کنید:")
-			return
-		}
-
-		var inboundID int
-		var priceToman int64
-		var priceUSD float64
-		var oid int64
-
-		if sess.dynamicServiceID > 0 {
-			ds, err := b.store.GetDynamicService(ctx, sess.dynamicServiceID)
-			if err != nil {
-				b.clearSession(uid)
-				b.sendText(uid, "سرویس یافت نشد.")
-				return
-			}
-			inboundID = ds.InboundID
-			existingPanel, err := b.panel.ExistingUsernames(ctx, []int{inboundID})
-			if err == nil && existingPanel[strings.ToLower(username)] {
-				b.sendText(uid, "این نام کاربری در پنل 3x-ui وجود دارد. نام دیگری وارد کنید:")
-				return
-			}
-			oid, err = b.store.CreateCustomOrder(ctx, uid, ds, sess.customVolumeGB, username)
-			if err != nil {
-				b.sendText(uid, "خطا در ثبت سفارش: "+err.Error())
-				return
-			}
-			priceToman = int64(sess.customVolumeGB) * ds.PricePerGB
-			priceUSD = float64(sess.customVolumeGB) * ds.PriceUSDPerGB
-		} else {
-			plan, err := b.store.GetPlan(ctx, sess.planID)
-			if err != nil {
-				b.sendText(uid, "پلن یافت نشد.")
-				b.clearSession(uid)
-				return
-			}
-			existingPanel, err := b.panel.ExistingUsernames(ctx, store.ParseInboundIDs(plan.InboundIDs, plan.InboundID))
-			if err == nil && existingPanel[strings.ToLower(username)] {
-				b.sendText(uid, "این نام کاربری در پنل 3x-ui وجود دارد. نام دیگری وارد کنید:")
-				return
-			}
-			oid, err = b.store.CreateOrder(ctx, uid, plan, username)
-			if err != nil {
-				b.sendText(uid, "خطا در ثبت سفارش: "+err.Error())
-				return
-			}
-			priceToman = plan.Price
-			priceUSD = plan.PriceUSD
-		}
-
-		sess.orderID = oid
-		sess.step = "await_receipt"
-		b.showPaymentOptions(ctx, uid, oid, priceToman, priceUSD)
+		b.finalizeUsernameSelection(ctx, uid, username, false)
 
 	case "await_discount":
 		oid := sess.orderID
@@ -697,7 +641,114 @@ func (b *Bot) startPurchase(ctx context.Context, uid, planID int64) {
 	sess.step = "await_username"
 	sess.planID = planID
 	sess.dynamicServiceID = 0
-	b.sendText(uid, fmt.Sprintf("پلن انتخابی: %s\nلطفاً یک نام کاربری انگلیسی (بدون فاصله، ۳ تا ۳۲ کاراکتر) وارد کنید:", plan.Title))
+	b.promptUsername(uid, fmt.Sprintf("پلن انتخابی: %s\nلطفاً یک نام کاربری انگلیسی (بدون فاصله، ۳ تا ۳۲ کاراکتر) وارد کنید یا از نام کاربری رندوم استفاده کنید:", plan.Title))
+}
+
+func (b *Bot) promptUsername(uid int64, text string) {
+	m := tgbotapi.NewMessage(uid, text)
+	m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup([]tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("🎲 استفاده از نام کاربری رندوم", "buy:randuser"),
+	})
+	_, _ = b.api.Send(m)
+}
+
+func shortRandomUsername() string {
+	const chars = "abcdefghjkmnpqrstuvwxyz23456789"
+	buf := make([]byte, 5)
+	_, _ = rand.Read(buf)
+	out := make([]byte, 5)
+	for i := range buf {
+		out[i] = chars[int(buf[i])%len(chars)]
+	}
+	return "q2_" + string(out)
+}
+
+func (b *Bot) handleRandomUsername(ctx context.Context, uid int64) {
+	sess := b.getSession(uid)
+	if sess.step != "await_username" || (sess.planID == 0 && sess.dynamicServiceID == 0) {
+		b.sendText(uid, "ابتدا یک پلن انتخاب کنید.")
+		return
+	}
+	for i := 0; i < 6; i++ {
+		candidate := shortRandomUsername()
+		if b.finalizeUsernameSelection(ctx, uid, candidate, true) {
+			return
+		}
+	}
+	b.promptUsername(uid, "خطا در تولید نام کاربری یکتا؛ لطفاً یک نام کاربری وارد کنید:")
+}
+
+func (b *Bot) finalizeUsernameSelection(ctx context.Context, uid int64, username string, silentDuplicate bool) bool {
+	sess := b.getSession(uid)
+	existsDB, err := b.store.UsernameExistsInDB(ctx, username)
+	if err != nil {
+		if !silentDuplicate {
+			b.sendText(uid, "خطا در بررسی نام کاربری: "+err.Error())
+		}
+		return false
+	}
+	if existsDB {
+		if !silentDuplicate {
+			b.promptUsername(uid, "این نام کاربری قبلاً ثبت شده است. نام دیگری وارد کنید:")
+		}
+		return false
+	}
+
+	var priceToman int64
+	var priceUSD float64
+	var oid int64
+
+	if sess.dynamicServiceID > 0 {
+		ds, err := b.store.GetDynamicService(ctx, sess.dynamicServiceID)
+		if err != nil {
+			b.clearSession(uid)
+			b.sendText(uid, "سرویس یافت نشد.")
+			return true
+		}
+		existsPanel, err := b.panel.UsernameExists(ctx, username, []int{ds.InboundID})
+		if err == nil && existsPanel {
+			if !silentDuplicate {
+				b.promptUsername(uid, "این نام کاربری در پنل 3x-ui وجود دارد. نام دیگری وارد کنید:")
+			}
+			return false
+		}
+		oid, err = b.store.CreateCustomOrder(ctx, uid, ds, sess.customVolumeGB, username)
+		if err != nil {
+			b.sendText(uid, "خطا در ثبت سفارش: "+err.Error())
+			return true
+		}
+		priceToman = int64(sess.customVolumeGB) * ds.PricePerGB
+		priceUSD = float64(sess.customVolumeGB) * ds.PriceUSDPerGB
+	} else {
+		plan, err := b.store.GetPlan(ctx, sess.planID)
+		if err != nil {
+			b.sendText(uid, "پلن یافت نشد.")
+			b.clearSession(uid)
+			return true
+		}
+		existsPanel, err := b.panel.UsernameExists(ctx, username, store.ParseInboundIDs(plan.InboundIDs, plan.InboundID))
+		if err == nil && existsPanel {
+			if !silentDuplicate {
+				b.promptUsername(uid, "این نام کاربری در پنل 3x-ui وجود دارد. نام دیگری وارد کنید:")
+			}
+			return false
+		}
+		oid, err = b.store.CreateOrder(ctx, uid, plan, username)
+		if err != nil {
+			b.sendText(uid, "خطا در ثبت سفارش: "+err.Error())
+			return true
+		}
+		priceToman = plan.Price
+		priceUSD = plan.PriceUSD
+	}
+
+	sess.orderID = oid
+	sess.step = "await_receipt"
+	if silentDuplicate {
+		b.sendText(uid, fmt.Sprintf("نام کاربری رندوم انتخاب‌شده: %s", username))
+	}
+	b.showPaymentOptions(ctx, uid, oid, priceToman, priceUSD)
+	return true
 }
 
 func (b *Bot) startDynamicPurchase(ctx context.Context, uid, dynID int64) {

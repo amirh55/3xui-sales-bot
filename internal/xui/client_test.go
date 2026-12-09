@@ -87,4 +87,9 @@ func TestClientLoginTrafficAndSessionRefresh(t *testing.T) {
 	if err != nil || !names["existinguser"] {
 		t.Fatalf("expected existinguser in names, got %v err=%v", names, err)
 	}
+
+	exists, err := client.UsernameExists(ctx, "buyer_01", []int{1})
+	if err != nil || !exists {
+		t.Fatalf("expected buyer_01 to exist, got exists=%v err=%v", exists, err)
+	}
 }
