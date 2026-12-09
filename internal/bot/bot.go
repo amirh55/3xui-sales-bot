@@ -23,6 +23,7 @@ import (
 	"github.com/amirh55/3xui-sales-bot/internal/store"
 	"github.com/amirh55/3xui-sales-bot/internal/xui"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 var usernameRe = regexp.MustCompile(`^[A-Za-z0-9_]{3,32}$`)
@@ -137,7 +138,12 @@ func (b *Bot) handleUpdate(ctx context.Context, upd tgbotapi.Update) {
 					_ = b.store.SetReferredByIfNew(ctx, uid, refID)
 				}
 			}
-			b.sendMainMenu(uid, "به ربات فروش VPN (متصل به پنل 3x-ui) خوش آمدید. یکی از گزینه‌های زیر را انتخاب کنید:")
+			firstName := strings.TrimSpace(msg.From.FirstName)
+			if firstName == "" {
+				firstName = "کاربر"
+			}
+			welcome := fmt.Sprintf("سلام %s عزیز!\nبه ربات Q2VPN خوش آمدید.\n\nاز منوی زیر گزینه مورد نظر خود را انتخاب کنید:", firstName)
+			b.sendMainMenu(uid, welcome)
 		case "admin":
 			if !b.isAdmin(uid) {
 				b.sendText(uid, "شما دسترسی مدیریت ندارید.")
@@ -173,27 +179,30 @@ func (b *Bot) handleUpdate(ctx context.Context, upd tgbotapi.Update) {
 }
 
 func (b *Bot) sendMainMenu(chatID int64, text string) {
-	rows := [][]tgbotapi.InlineKeyboardButton{
+	rows := [][]tgbotapi.KeyboardButton{
 		{
-			tgbotapi.NewInlineKeyboardButtonData("🛒 خرید سرویس", "buy:list"),
-			tgbotapi.NewInlineKeyboardButtonData("🎁 اکانت تست رایگان", "trial:claim"),
+			tgbotapi.NewKeyboardButton("🛒 خرید سرویس"),
+			tgbotapi.NewKeyboardButton("🎁 اکانت تست رایگان"),
 		},
 		{
-			tgbotapi.NewInlineKeyboardButtonData("📱 سرویس‌های من", "account:list"),
-			tgbotapi.NewInlineKeyboardButtonData("👛 کیف پول و دعوت", "wallet:info"),
+			tgbotapi.NewKeyboardButton("📱 سرویس‌های من"),
+			tgbotapi.NewKeyboardButton("👛 کیف پول و دعوت"),
 		},
 		{
-			tgbotapi.NewInlineKeyboardButtonData("🌐 پنل وب من", "portal:link"),
-			tgbotapi.NewInlineKeyboardButtonData("💬 پشتیبانی (تیکت)", "support:new"),
+			tgbotapi.NewKeyboardButton("🌐 پنل وب من"),
+			tgbotapi.NewKeyboardButton("💬 پشتیبانی"),
+		},
+		{
+			tgbotapi.NewKeyboardButton("📖 آموزش اتصال"),
 		},
 	}
 	if b.isAdmin(chatID) {
-		rows = append(rows, []tgbotapi.InlineKeyboardButton{
-			tgbotapi.NewInlineKeyboardButtonData("⚙️ پنل مدیریت", "admin:menu"),
-		})
+		rows[3] = append(rows[3], tgbotapi.NewKeyboardButton("⚙️ پنل مدیریت"))
 	}
+	kb := tgbotapi.NewReplyKeyboard(rows...)
+	kb.ResizeKeyboard = true
 	m := tgbotapi.NewMessage(chatID, text)
-	m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
+	m.ReplyMarkup = kb
 	_, _ = b.api.Send(m)
 }
 
@@ -262,6 +271,8 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 		sess := b.getSession(uid)
 		sess.step = "await_support_ticket"
 		b.sendText(uid, "لطفاً پیام پشتیبانی خود را (همراه با نام کاربری سرویس در صورت نیاز) ارسال کنید تا تیکت ثبت شود:")
+	case data == "tutorial:show":
+		b.sendTutorial(ctx, uid)
 	case strings.HasPrefix(data, "pay:discount:"):
 		oid, _ := strconv.ParseInt(strings.TrimPrefix(data, "pay:discount:"), 10, 64)
 		sess := b.getSession(uid)
@@ -356,6 +367,46 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgbotapi.CallbackQuery) {
 
 func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) {
 	uid := msg.From.ID
+	txt := strings.TrimSpace(msg.Text)
+
+	switch txt {
+	case "🛒 خرید سرویس":
+		b.clearSession(uid)
+		b.showPlansForPurchase(ctx, uid)
+		return
+	case "🎁 اکانت تست رایگان":
+		b.clearSession(uid)
+		b.handleTrial(ctx, uid)
+		return
+	case "📱 سرویس‌های من":
+		b.clearSession(uid)
+		b.showUserAccounts(ctx, uid)
+		return
+	case "👛 کیف پول و دعوت":
+		b.clearSession(uid)
+		b.showWalletAndReferral(ctx, uid)
+		return
+	case "🌐 پنل وب من":
+		b.clearSession(uid)
+		b.sendCustomerPortalLink(ctx, uid)
+		return
+	case "💬 پشتیبانی":
+		sess := b.getSession(uid)
+		sess.step = "await_support_ticket"
+		b.sendText(uid, "لطفاً پیام پشتیبانی خود را (همراه با نام کاربری سرویس در صورت نیاز) ارسال کنید تا تیکت ثبت شود:")
+		return
+	case "📖 آموزش اتصال":
+		b.clearSession(uid)
+		b.sendTutorial(ctx, uid)
+		return
+	case "⚙️ پنل مدیریت":
+		if b.isAdmin(uid) {
+			b.clearSession(uid)
+			b.sendAdminMenu(uid)
+			return
+		}
+	}
+
 	sess := b.getSession(uid)
 
 	switch sess.step {
@@ -941,7 +992,7 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 	}
 
 	effCfg, _ := b.effectiveConfig(ctx)
-	connText, err := service.ProvisionOrderAccounts(ctx, b.panel, b.store, effCfg, o)
+	res, err := service.ProvisionOrderAccounts(ctx, b.panel, b.store, effCfg, o)
 	if err != nil {
 		_ = b.store.SetOrderStatus(ctx, o.ID, "failed")
 		b.sendText(adminID, "خطا در ساخت اکانت در پنل 3x-ui: "+err.Error())
@@ -961,7 +1012,7 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 	if adminID != o.TelegramID {
 		b.sendText(adminID, fmt.Sprintf("✅ سفارش #%d تأیید و اکانت %s ساخته شد.", o.ID, o.Username))
 	}
-	b.sendText(o.TelegramID, "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n"+connText)
+	b.NotifyProvisioned(o.TelegramID, res)
 }
 
 func (b *Bot) rejectOrder(ctx context.Context, adminID, orderID int64) {
@@ -1266,6 +1317,43 @@ func (b *Bot) saveReceiptFile(orderID int64, fileID string) {
 	}
 	defer f.Close()
 	_, _ = io.Copy(f, io.LimitReader(resp.Body, 10<<20))
+}
+
+func (b *Bot) NotifyProvisioned(chatID int64, res *service.ProvisionedResult) {
+	if res == nil {
+		return
+	}
+	caption := "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n" + res.Text
+	tutKB := tgbotapi.NewInlineKeyboardMarkup([]tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("📖 آموزش اتصال", "tutorial:show"),
+	})
+
+	if res.QRTarget != "" && len(caption) <= 1024 {
+		if png, err := qrcode.Encode(res.QRTarget, qrcode.Medium, 512); err == nil {
+			p := tgbotapi.NewPhoto(chatID, tgbotapi.FileBytes{Name: "qrcode.png", Bytes: png})
+			p.Caption = caption
+			p.ReplyMarkup = tutKB
+			if _, err := b.api.Send(p); err == nil {
+				return
+			}
+		}
+	}
+	m := tgbotapi.NewMessage(chatID, caption)
+	m.ReplyMarkup = tutKB
+	_, _ = b.api.Send(m)
+}
+
+func (b *Bot) sendTutorial(ctx context.Context, chatID int64) {
+	tut, _ := b.store.GetSetting(ctx, "tutorial_text")
+	if strings.TrimSpace(tut) == "" {
+		tut = "📖 راهنمای اتصال سریع:\n\n" +
+			"1️⃣ برنامه مناسب سیستم‌عامل خود را نصب کنید:\n" +
+			"• اندروید: v2rayNG یا Hiddify\n" +
+			"• آیفون: Streisand یا V2Box\n" +
+			"• ویندوز/مک: Hiddify یا v2rayN\n\n" +
+			"2️⃣ لینک اشتراک (Subscription) یا لینک کانفیگ را کپی کرده و در برنامه Import (افزودن از کلیپ‌بورد) کنید، یا QR Code را اسکن نمایید."
+	}
+	b.sendText(chatID, tut)
 }
 
 func (b *Bot) NotifyUser(chatID int64, text string) {

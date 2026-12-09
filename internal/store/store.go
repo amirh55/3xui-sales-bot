@@ -310,6 +310,30 @@ func (s *Store) DeletePlan(ctx context.Context, id int64) error {
 	return err
 }
 
+func (s *Store) UpdatePlan(ctx context.Context, p Plan) error {
+	days := p.DurationDays
+	if days <= 0 && p.Months > 0 {
+		days = p.Months * 30
+	}
+	if days <= 0 {
+		days = 30
+	}
+	limitIP := p.LimitIP
+	if limitIP <= 0 {
+		limitIP = 1
+	}
+	inbIDs := strings.TrimSpace(p.InboundIDs)
+	if inbIDs == "" && p.InboundID > 0 {
+		inbIDs = fmt.Sprintf("%d", p.InboundID)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE plans
+		SET code = ?, title = ?, protocol = ?, volume_gb = ?, duration_days = ?, limit_ip = ?, price = ?, price_usd = ?, inbound_id = ?, inbound_ids = ?
+		WHERE id = ?
+	`, p.Code, p.Title, strings.ToLower(p.Protocol), p.VolumeGB, days, limitIP, p.Price, p.PriceUSD, p.InboundID, inbIDs, p.ID)
+	return err
+}
+
 func (s *Store) UsernameExistsInDB(ctx context.Context, username string) (bool, error) {
 	var cnt int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM accounts WHERE lower(username) = lower(?)`, username).Scan(&cnt)

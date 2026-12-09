@@ -12,18 +12,26 @@ import (
 	"github.com/google/uuid"
 )
 
+type ProvisionedResult struct {
+	SubURL      string
+	FirstConfig string
+	Text        string
+	QRTarget    string
+}
+
 // ProvisionOrderAccounts creates a client on all selected inbounds of an order
-// using a single shared subId so 3x-ui merges them into one subscription link.
+// using a single shared subId so 3x-ui merges them into one subscription link,
+// returning the subscription link and ONLY the first config link.
 func ProvisionOrderAccounts(
 	ctx context.Context,
 	panel *xui.Client,
 	st *store.Store,
 	cfg *config.Config,
 	o *store.Order,
-) (string, error) {
+) (*ProvisionedResult, error) {
 	inboundIDs := store.ParseInboundIDs(o.InboundIDs, o.InboundID)
 	if len(inboundIDs) == 0 {
-		return "", fmt.Errorf("هیچ Inboundی برای سفارش #%d ثبت نشده است", o.ID)
+		return nil, fmt.Errorf("هیچ Inboundی برای سفارش #%d ثبت نشده است", o.ID)
 	}
 
 	days := o.DurationDays
@@ -45,7 +53,7 @@ func ProvisionOrderAccounts(
 
 	firstInb, err := panel.GetInbound(ctx, inboundIDs[0])
 	if err != nil {
-		return "", fmt.Errorf("خطا در دریافت Inbound %d: %w", inboundIDs[0], err)
+		return nil, fmt.Errorf("خطا در دریافت Inbound %d: %w", inboundIDs[0], err)
 	}
 	firstProto := strings.ToLower(strings.TrimSpace(firstInb.Protocol))
 	stream := xui.ParseJSONObject(firstInb.StreamSettings)
@@ -72,7 +80,7 @@ func ProvisionOrderAccounts(
 	}
 
 	if err := panel.AddClientToInbounds(ctx, inboundIDs, client); err != nil {
-		return "", fmt.Errorf("خطا در ساخت اکانت در پنل 3x-ui: %w", err)
+		return nil, fmt.Errorf("خطا در ساخت اکانت در پنل 3x-ui: %w", err)
 	}
 
 	identity := clientUUID
@@ -98,40 +106,39 @@ func ProvisionOrderAccounts(
 		VolumeGB:      o.VolumeGB,
 		ExpiryMS:      expiry,
 	}); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	cfgNoSub := *cfg
 	cfgNoSub.XUISubURL = ""
 
-	var links []string
-	for _, iid := range inboundIDs {
-		inb, err := panel.GetInbound(ctx, iid)
-		if err != nil {
-			continue
-		}
-		proto := strings.ToLower(strings.TrimSpace(inb.Protocol))
-		cred := clientUUID
-		ident := clientUUID
-		if proto == "trojan" || proto == "shadowsocks" {
-			cred = pass
-			if proto == "trojan" {
-				ident = pass
-			} else {
-				ident = o.Username
-			}
-		}
-		if txt, err := RenderConnection(&cfgNoSub, proto, inb, o.Username, cred, ident, sharedSubID); err == nil {
-			links = append(links, txt)
-		}
+	firstConfig, _ := RenderConnection(&cfgNoSub, firstProto, firstInb, o.Username, credential, identity, sharedSubID)
+	subURL := ""
+	if cfg != nil && cfg.XUISubURL != "" {
+		subURL = fmt.Sprintf("%s/%s", cfg.XUISubURL, sharedSubID)
 	}
 
-	out := strings.Join(links, "\n\n")
-	if cfg != nil && cfg.XUISubURL != "" {
-		out += fmt.Sprintf("\n\n🔗 لینک اشتراک یکپارچه (Subscription):\n%s/%s", cfg.XUISubURL, sharedSubID)
+	var parts []string
+	if subURL != "" {
+		parts = append(parts, "🔗 لینک اشتراک (Subscription):\n"+subURL)
 	}
-	if out == "" {
-		out = fmt.Sprintf("اکانت %s ساخته شد (زمان: %s).", o.Username, time.UnixMilli(expiry).Format("2006-01-02"))
+	if firstConfig != "" {
+		parts = append(parts, firstConfig)
 	}
-	return out, nil
+	text := strings.Join(parts, "\n\n")
+	if text == "" {
+		text = fmt.Sprintf("اکانت %s ساخته شد (اعتبار تا %s).", o.Username, time.UnixMilli(expiry).Format("2006-01-02"))
+	}
+
+	qrTarget := subURL
+	if qrTarget == "" {
+		qrTarget = firstConfig
+	}
+
+	return &ProvisionedResult{
+		SubURL:      subURL,
+		FirstConfig: firstConfig,
+		Text:        text,
+		QRTarget:    qrTarget,
+	}, nil
 }

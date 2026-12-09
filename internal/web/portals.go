@@ -367,10 +367,10 @@ func (s *Server) handleGatewayCallback(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			effCfg := s.effectiveConfig(r.Context())
-			if txt, err := service.ProvisionOrderAccounts(r.Context(), s.panel, s.store, effCfg, o); err == nil {
+			if res, err := service.ProvisionOrderAccounts(r.Context(), s.panel, s.store, effCfg, o); err == nil {
 				_ = s.store.SetOrderStatus(r.Context(), o.ID, "paid")
 				if s.notifier != nil {
-					s.notifier.NotifyUser(o.TelegramID, fmt.Sprintf("✅ پرداخت آنلاین موفق (کد پیگیری: %s)!\n\n%s", ver.RefID, txt))
+					s.notifier.NotifyProvisioned(o.TelegramID, res)
 				}
 			}
 		}

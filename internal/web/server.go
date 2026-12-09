@@ -28,6 +28,7 @@ import (
 
 type Notifier interface {
 	NotifyUser(chatID int64, text string)
+	NotifyProvisioned(chatID int64, res *service.ProvisionedResult)
 }
 
 type Server struct {
@@ -95,6 +96,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/accounts/delete", s.requirePerm("accounts", s.handleAccountDelete))
 	mux.HandleFunc("/plans", s.requirePerm("plans", s.handlePlans))
 	mux.HandleFunc("/plans/create", s.requirePerm("plans", s.handlePlanCreate))
+	mux.HandleFunc("/plans/edit", s.requirePerm("plans", s.handlePlanEdit))
 	mux.HandleFunc("/plans/toggle", s.requirePerm("plans", s.handlePlanToggle))
 	mux.HandleFunc("/plans/delete", s.requirePerm("plans", s.handlePlanDelete))
 	mux.HandleFunc("/dynamic/create", s.requirePerm("plans", s.handleDynamicCreate))
@@ -393,7 +395,7 @@ func (s *Server) handleOrderApprove(w http.ResponseWriter, r *http.Request) {
 	}
 
 	effCfg := s.effectiveConfig(r.Context())
-	connText, err := service.ProvisionOrderAccounts(r.Context(), s.panel, s.store, effCfg, o)
+	res, err := service.ProvisionOrderAccounts(r.Context(), s.panel, s.store, effCfg, o)
 	if err != nil {
 		log.Printf("order #%d provision error: %v", o.ID, err)
 		_ = s.store.SetOrderStatus(r.Context(), o.ID, "failed")
@@ -403,7 +405,7 @@ func (s *Server) handleOrderApprove(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.SetOrderStatus(r.Context(), o.ID, "paid")
 
 	if s.notifier != nil {
-		s.notifier.NotifyUser(o.TelegramID, "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n"+connText)
+		s.notifier.NotifyProvisioned(o.TelegramID, res)
 	}
 	http.Redirect(w, r, "/orders?msg=سفارش+تأیید+و+اکانت+ساخته+شد", http.StatusSeeOther)
 }
@@ -569,6 +571,108 @@ func (s *Server) handlePlanCreate(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/plans?msg=پلن+جدید+با+موفقیت+ثبت+شد", http.StatusSeeOther)
 }
 
+func (s *Server) handlePlanEdit(w http.ResponseWriter, r *http.Request) {
+	idStr := r.URL.Query().Get("id")
+	if r.Method == http.MethodPost {
+		idStr = r.FormValue("id")
+	}
+	pid, _ := strconv.ParseInt(idStr, 10, 64)
+	plan, err := s.store.GetPlan(r.Context(), pid)
+	if err != nil {
+		http.Redirect(w, r, "/plans?msg=پلن+یافت+نشد", http.StatusSeeOther)
+		return
+	}
+
+	allInbounds, panelErr := s.fetchLiveInbounds(r.Context())
+	var supportedInbounds []xui.Inbound
+	liveMap := make(map[int]xui.Inbound)
+	for _, inb := range allInbounds {
+		liveMap[inb.ID] = inb
+		if service.IsSupportedProtocol(inb.Protocol) {
+			supportedInbounds = append(supportedInbounds, inb)
+		}
+	}
+
+	if r.Method == http.MethodPost {
+		vol, _ := strconv.Atoi(r.FormValue("volume_gb"))
+		days, _ := strconv.Atoi(r.FormValue("duration_days"))
+		limitIP, _ := strconv.Atoi(r.FormValue("limit_ip"))
+		price, _ := strconv.ParseInt(r.FormValue("price"), 10, 64)
+		priceUSD, _ := strconv.ParseFloat(r.FormValue("price_usd"), 64)
+		title := strings.TrimSpace(r.FormValue("title"))
+		code := strings.TrimSpace(r.FormValue("code"))
+		if code == "" {
+			code = plan.Code
+		}
+		var inboundIDs []int
+		for _, raw := range r.Form["inbound_ids"] {
+			if id, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && id > 0 {
+				inboundIDs = append(inboundIDs, id)
+			}
+		}
+		if len(inboundIDs) == 0 {
+			if fallbackID, err := strconv.Atoi(strings.TrimSpace(r.FormValue("inbound_id"))); err == nil && fallbackID > 0 {
+				inboundIDs = append(inboundIDs, fallbackID)
+			}
+		}
+		var validIDs []string
+		protoSet := make(map[string]bool)
+		var firstID int
+		var lastProto string
+		for _, iid := range inboundIDs {
+			inb, ok := liveMap[iid]
+			p := strings.ToLower(strings.TrimSpace(inb.Protocol))
+			if !ok || !service.IsSupportedProtocol(p) {
+				continue
+			}
+			if firstID == 0 {
+				firstID = iid
+			}
+			validIDs = append(validIDs, strconv.Itoa(iid))
+			protoSet[p] = true
+			lastProto = p
+		}
+		if len(validIDs) == 0 || title == "" {
+			http.Redirect(w, r, fmt.Sprintf("/plans/edit?id=%d&msg=اطلاعات+نامعتبر+است", pid), http.StatusSeeOther)
+			return
+		}
+		planProto := lastProto
+		if len(protoSet) > 1 {
+			planProto = "multi"
+		}
+		if err := s.store.UpdatePlan(r.Context(), store.Plan{
+			ID:           pid,
+			Code:         code,
+			Title:        title,
+			Protocol:     planProto,
+			VolumeGB:     vol,
+			DurationDays: days,
+			LimitIP:      limitIP,
+			Price:        price,
+			PriceUSD:     priceUSD,
+			InboundID:    firstID,
+			InboundIDs:   strings.Join(validIDs, ","),
+		}); err != nil {
+			http.Redirect(w, r, fmt.Sprintf("/plans/edit?id=%d&msg=خطا+در+بروزرسانی+پلن", pid), http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/plans?msg=پلن+با+موفقیت+ویرایش+شد", http.StatusSeeOther)
+		return
+	}
+
+	selectedMap := make(map[int]bool)
+	for _, id := range store.ParseInboundIDs(plan.InboundIDs, plan.InboundID) {
+		selectedMap[id] = true
+	}
+	s.renderPage(w, r, "plan_edit", map[string]any{
+		"Plan":     plan,
+		"Inbounds": supportedInbounds,
+		"Selected": selectedMap,
+		"PanelErr": panelErr,
+		"Flash":    r.URL.Query().Get("msg"),
+	})
+}
+
 func (s *Server) handlePlanToggle(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		pid, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
@@ -607,6 +711,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"stars_enabled":         boolFormStr(r.FormValue("stars_enabled") == "on"),
 			"stars_rate_toman":      strings.TrimSpace(r.FormValue("stars_rate_toman")),
 			"referral_reward_toman": strings.TrimSpace(r.FormValue("referral_reward_toman")),
+			"tutorial_text":         strings.TrimSpace(r.FormValue("tutorial_text")),
 		}
 		if key := strings.TrimSpace(r.FormValue("oxapay_merchant_api_key")); key != "" {
 			updates["oxapay_merchant_api_key"] = key
@@ -636,6 +741,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	starsEnabled, _ := s.store.GetSetting(r.Context(), "stars_enabled")
 	starsRate, _ := s.store.GetSetting(r.Context(), "stars_rate_toman")
 	refReward, _ := s.store.GetSetting(r.Context(), "referral_reward_toman")
+	tutorialText, _ := s.store.GetSetting(r.Context(), "tutorial_text")
 	zp, _ := s.store.GetGatewayConfig(r.Context(), "zarinpal")
 	zb, _ := s.store.GetGatewayConfig(r.Context(), "zibal")
 
@@ -662,6 +768,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		"StarsEnabled":  starsEnabled == "true",
 		"StarsRate":     starsRate,
 		"RefReward":     refReward,
+		"TutorialText":  tutorialText,
 		"ZarinPal":      zp,
 		"Zibal":         zb,
 		"Inbounds":      supportedInbounds,
@@ -718,6 +825,7 @@ const templatesHTML = `
   .inbound-item input[type=checkbox]{width:auto;margin:0;accent-color:var(--accent)}
   .check-row{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px}
   .check-row input[type=checkbox]{width:auto;margin:0;accent-color:var(--accent)}
+  .actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 </style>
 </head>
 <body>
@@ -801,7 +909,7 @@ const templatesHTML = `
       <td>{{.ID}}</td><td>{{.TelegramID}}</td><td>{{.Username}}</td><td>{{upper .Protocol}}</td>
       <td>{{fmtVol .VolumeGB}} / {{.DurationDays}} روز</td><td>{{.Price}}</td>
       <td><span class="badge">{{.Status}}</span></td>
-      <td style="display:flex;gap:6px;flex-wrap:wrap">
+      <td><div class="actions">
         {{if .ReceiptFileID}}<a class="btn btn-sm btn-ghost" href="/orders/receipt?id={{.ID}}" target="_blank">🖼️ رسید</a>{{end}}
         {{if or (eq .Status "review") (eq .Status "awaiting_receipt") (eq .Status "failed")}}
         <form method="post" action="/orders/approve" style="margin:0">
@@ -813,7 +921,7 @@ const templatesHTML = `
           <button class="btn btn-bad btn-sm" type="submit">رد</button>
         </form>
         {{end}}
-      </td>
+      </div></td>
     </tr>
   {{else}}<tr><td colspan="8" class="muted">سفارشی ثبت نشده است.</td></tr>{{end}}
   </tbody>
@@ -928,7 +1036,8 @@ const templatesHTML = `
       <td>{{fmtVol .VolumeGB}} / {{.DurationDays}} روز</td><td>{{.LimitIP}}</td>
       <td>{{.Price}} / ${{.PriceUSD}}</td><td>{{.InboundIDs}}</td>
       <td>{{if .Enabled}}<span class="badge badge-ok">فعال</span>{{else}}<span class="badge badge-bad">غیرفعال</span>{{end}}</td>
-      <td style="display:flex;gap:6px">
+      <td><div class="actions">
+        <a class="btn btn-sm" href="/plans/edit?id={{.ID}}">✏️ ویرایش</a>
         <form method="post" action="/plans/toggle" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
           <button class="btn btn-warn btn-sm" type="submit">تغییر وضعیت</button>
@@ -937,7 +1046,7 @@ const templatesHTML = `
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
           <button class="btn btn-bad btn-sm" type="submit">حذف</button>
         </form>
-      </td>
+      </div></td>
     </tr>
   {{else}}<tr><td colspan="9" class="muted">پلنی ثبت نشده است.</td></tr>{{end}}
   </tbody>
@@ -1081,6 +1190,10 @@ function toggleAllInbounds(checked) {
         <input id="s_sub" name="xui_sub_url" value="{{.Cfg.XUISubURL}}">
       </div>
     </div>
+    <div class="field" style="margin-top:12px">
+      <label for="s_tut">متن آموزش اتصال (نمایش با کلیک روی دکمه آموزش اتصال)</label>
+      <textarea id="s_tut" name="tutorial_text" rows="4">{{.TutorialText}}</textarea>
+    </div>
   </div>
 
   <div class="card">
@@ -1114,6 +1227,60 @@ function toggleAllInbounds(checked) {
 </form>
 {{template "foot" .}}{{end}}
 
+{{define "plan_edit"}}{{template "head" .}}
+{{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+    <h3 style="margin:0">ویرایش پلن: {{.Plan.Title}}</h3>
+    <a class="btn btn-ghost btn-sm" href="/plans">بازگشت به لیست پلن‌ها</a>
+  </div>
+  <form method="post" action="/plans/edit">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="id" value="{{.Plan.ID}}">
+    <div class="form-grid">
+      <div class="field"><label>عنوان پلن</label><input name="title" value="{{.Plan.Title}}" required></div>
+      <div class="field"><label>کد یکتای پلن</label><input name="code" value="{{.Plan.Code}}" required></div>
+      <div class="field"><label>حجم به گیگابایت (۰ = نامحدود)</label><input name="volume_gb" type="number" min="0" value="{{.Plan.VolumeGB}}" required></div>
+      <div class="field"><label>مدت اعتبار (روز)</label><input name="duration_days" type="number" min="1" value="{{.Plan.DurationDays}}" required></div>
+      <div class="field"><label>محدودیت کاربر همزمان (Limit IP)</label><input name="limit_ip" type="number" min="1" value="{{.Plan.LimitIP}}" required></div>
+      <div class="field"><label>قیمت به تومان</label><input name="price" type="number" min="0" value="{{.Plan.Price}}" required></div>
+      <div class="field"><label>قیمت به دلار (OxaPay)</label><input name="price_usd" type="number" min="0" step="0.01" value="{{.Plan.PriceUSD}}"></div>
+    </div>
+    <div class="inbound-picker">
+      <div class="field">
+        <label>انتخاب Inboundهای 3x-ui (چندانتخابی + جستجو)</label>
+        <input type="search" oninput="filterInbounds(this.value)">
+      </div>
+      {{if .Inbounds}}
+      <div class="inbound-list" id="inbound_list">
+        {{range .Inbounds}}
+        <label class="inbound-item" data-search="{{.ID}} {{.Remark}} {{.Protocol}} {{.Port}}">
+          <input type="checkbox" name="inbound_ids" value="{{.ID}}" {{if index $.Selected .ID}}checked{{end}}>
+          <div>
+            <div><strong>#{{.ID}} — {{if .Remark}}{{.Remark}}{{else}}بدون نام{{end}}</strong></div>
+            <div class="muted">{{upper .Protocol}} • پورت {{.Port}} • {{if .Enable}}فعال{{else}}غیرفعال{{end}}</div>
+          </div>
+        </label>
+        {{end}}
+      </div>
+      {{else}}
+      <div class="field" style="margin-top:10px"><label>شناسه Inbound</label><input name="inbound_id" type="number" value="{{.Plan.InboundID}}"></div>
+      {{end}}
+    </div>
+    <div style="margin-top:14px"><button class="btn" type="submit">ذخیره تغییرات پلن</button></div>
+  </form>
+</div>
+<script>
+function filterInbounds(q) {
+  q = (q || '').trim().toLowerCase();
+  document.querySelectorAll('#inbound_list .inbound-item').forEach(function(el) {
+    var hay = (el.getAttribute('data-search') || '').toLowerCase();
+    el.style.display = (!q || hay.indexOf(q) !== -1) ? 'flex' : 'none';
+  });
+}
+</script>
+{{template "foot" .}}{{end}}
+
 {{define "discounts"}}{{template "head" .}}
 {{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
 <div class="card">
@@ -1134,10 +1301,10 @@ function toggleAllInbounds(checked) {
     <tr>
       <td><strong>{{.Code}}</strong></td><td>{{.Percent}}%</td><td>{{.UsedCount}} / {{.MaxUses}}</td><td>{{.ExpiresAt}}</td>
       <td>{{if .Enabled}}<span class="badge badge-ok">فعال</span>{{else}}<span class="badge badge-bad">غیرفعال</span>{{end}}</td>
-      <td style="display:flex;gap:6px">
+      <td><div class="actions">
         <form method="post" action="/discounts/toggle" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-warn btn-sm" type="submit">تغییر وضعیت</button></form>
         <form method="post" action="/discounts/delete" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-bad btn-sm" type="submit">حذف</button></form>
-      </td>
+      </div></td>
     </tr>
   {{else}}<tr><td colspan="6" class="muted">کد تخفیفی وجود ندارد.</td></tr>{{end}}
   </tbody>
@@ -1167,14 +1334,14 @@ function toggleAllInbounds(checked) {
     <tr>
       <td>{{.Title}}</td><td>{{.Username}}</td><td>{{.DiscountPercent}}%</td><td>{{.WalletBalance}}</td>
       <td>{{if .Enabled}}<span class="badge badge-ok">فعال</span>{{else}}<span class="badge badge-bad">غیرفعال</span>{{end}}</td>
-      <td style="display:flex;gap:6px;flex-wrap:wrap">
+      <td><div class="actions">
         <form method="post" action="/resellers/topup" style="margin:0;display:flex;gap:4px">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
           <input name="amount" type="number" style="width:110px" placeholder="مبلغ شارژ">
           <button class="btn btn-ok btn-sm" type="submit">شارژ</button>
         </form>
         <form method="post" action="/resellers/toggle" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-warn btn-sm" type="submit">تغییر وضعیت</button></form>
-      </td>
+      </div></td>
     </tr>
   {{else}}<tr><td colspan="6" class="muted">نماینده‌ای ثبت نشده است.</td></tr>{{end}}
   </tbody>
@@ -1207,10 +1374,10 @@ function toggleAllInbounds(checked) {
   {{range .Tickets}}
     <tr>
       <td>{{.ID}}</td><td>{{.TelegramID}}</td><td>{{.Subject}}</td><td><span class="badge">{{.Status}}</span></td><td>{{.UpdatedAt}}</td>
-      <td style="display:flex;gap:6px">
+      <td><div class="actions">
         <a class="btn btn-sm" href="/support?id={{.ID}}">مشاهده و پاسخ</a>
         <form method="post" action="/support/close" style="margin:0"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-bad btn-sm" type="submit">بستن</button></form>
-      </td>
+      </div></td>
     </tr>
   {{else}}<tr><td colspan="6" class="muted">تیکتی ثبت نشده است.</td></tr>{{end}}
   </tbody>
