@@ -105,6 +105,22 @@ func CreatePanelAccountWithOptions(
 	limitIP int,
 	trial bool,
 ) (*CreatedAccount, error) {
+	return CreatePanelAccountWithSubID(ctx, panel, protocol, inboundID, username, telegramID, volumeGB, durationDays, limitIP, "", trial)
+}
+
+func CreatePanelAccountWithSubID(
+	ctx context.Context,
+	panel *xui.Client,
+	protocol string,
+	inboundID int,
+	username string,
+	telegramID int64,
+	volumeGB int,
+	durationDays int,
+	limitIP int,
+	subID string,
+	trial bool,
+) (*CreatedAccount, error) {
 	protocol = strings.ToLower(strings.TrimSpace(protocol))
 	idField, ok := SupportedProtocols[protocol]
 	if !ok {
@@ -133,7 +149,9 @@ func CreatePanelAccountWithOptions(
 		expiry = AddDaysMS(durationDays, 0)
 	}
 
-	subID := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	if strings.TrimSpace(subID) == "" {
+		subID = strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
 	client := map[string]any{
 		"email":      username,
 		"enable":     true,

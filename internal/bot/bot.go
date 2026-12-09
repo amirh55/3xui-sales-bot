@@ -419,8 +419,7 @@ func (b *Bot) handleStatefulMessage(ctx context.Context, msg *tgbotapi.Message) 
 				b.clearSession(uid)
 				return
 			}
-			inboundID = plan.InboundID
-			existingPanel, err := b.panel.ExistingUsernames(ctx, []int{inboundID})
+			existingPanel, err := b.panel.ExistingUsernames(ctx, store.ParseInboundIDs(plan.InboundIDs, plan.InboundID))
 			if err == nil && existingPanel[strings.ToLower(username)] {
 				b.sendText(uid, "این نام کاربری در پنل 3x-ui وجود دارد. نام دیگری وارد کنید:")
 				return
@@ -936,30 +935,11 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 		return
 	}
 
-	days := o.DurationDays
-	if days <= 0 {
-		days = o.Months * 30
-	}
-	created, err := service.CreatePanelAccountWithOptions(ctx, b.panel, o.Protocol, o.InboundID, o.Username, o.TelegramID, o.VolumeGB, days, o.LimitIP, false)
+	effCfg, _ := b.effectiveConfig(ctx)
+	connText, err := service.ProvisionOrderAccounts(ctx, b.panel, b.store, effCfg, o)
 	if err != nil {
 		_ = b.store.SetOrderStatus(ctx, o.ID, "failed")
 		b.sendText(adminID, "خطا در ساخت اکانت در پنل 3x-ui: "+err.Error())
-		return
-	}
-	_, err = b.store.CreateAccount(ctx, store.Account{
-		TelegramID:    o.TelegramID,
-		OrderID:       o.ID,
-		InboundID:     o.InboundID,
-		Protocol:      o.Protocol,
-		Username:      created.Email,
-		PanelIdentity: created.Identity,
-		Credential:    created.Credential,
-		SubID:         created.SubID,
-		VolumeGB:      o.VolumeGB,
-		ExpiryMS:      created.ExpiryMS,
-	})
-	if err != nil {
-		b.sendText(adminID, "اکانت در پنل ساخته شد ولی ذخیره در دیتابیس خطا داد: "+err.Error())
 		return
 	}
 	_ = b.store.SetOrderStatus(ctx, o.ID, "paid")
@@ -973,14 +953,8 @@ func (b *Bot) approveOrder(ctx context.Context, adminID, orderID int64) {
 		}
 	}
 
-	inb, err := b.panel.GetInbound(ctx, o.InboundID)
-	var connText string
-	if err == nil {
-		effCfg, _ := b.effectiveConfig(ctx)
-		connText, _ = service.RenderConnection(effCfg, o.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID)
-	}
 	if adminID != o.TelegramID {
-		b.sendText(adminID, fmt.Sprintf("✅ سفارش #%d تأیید و اکانت %s ساخته شد.", o.ID, created.Email))
+		b.sendText(adminID, fmt.Sprintf("✅ سفارش #%d تأیید و اکانت %s ساخته شد.", o.ID, o.Username))
 	}
 	b.sendText(o.TelegramID, "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n"+connText)
 }

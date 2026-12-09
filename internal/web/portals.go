@@ -366,27 +366,11 @@ func (s *Server) handleGatewayCallback(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else {
-			if created, err := service.CreatePanelAccountWithOptions(r.Context(), s.panel, o.Protocol, o.InboundID, o.Username, o.TelegramID, o.VolumeGB, days, o.LimitIP, false); err == nil {
-				_, _ = s.store.CreateAccount(r.Context(), store.Account{
-					TelegramID:    o.TelegramID,
-					OrderID:       o.ID,
-					InboundID:     o.InboundID,
-					Protocol:      o.Protocol,
-					Username:      created.Email,
-					PanelIdentity: created.Identity,
-					Credential:    created.Credential,
-					SubID:         created.SubID,
-					VolumeGB:      o.VolumeGB,
-					ExpiryMS:      created.ExpiryMS,
-				})
+			effCfg := s.effectiveConfig(r.Context())
+			if txt, err := service.ProvisionOrderAccounts(r.Context(), s.panel, s.store, effCfg, o); err == nil {
 				_ = s.store.SetOrderStatus(r.Context(), o.ID, "paid")
 				if s.notifier != nil {
-					if inb, err := s.panel.GetInbound(r.Context(), o.InboundID); err == nil {
-						effCfg := s.effectiveConfig(r.Context())
-						if txt, err := service.RenderConnection(effCfg, o.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID); err == nil {
-							s.notifier.NotifyUser(o.TelegramID, fmt.Sprintf("✅ پرداخت آنلاین موفق (کد پیگیری: %s)!\n\n%s", ver.RefID, txt))
-						}
-					}
+					s.notifier.NotifyUser(o.TelegramID, fmt.Sprintf("✅ پرداخت آنلاین موفق (کد پیگیری: %s)!\n\n%s", ver.RefID, txt))
 				}
 			}
 		}

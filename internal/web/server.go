@@ -386,33 +386,17 @@ func (s *Server) handleOrderApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	created, err := service.CreatePanelAccountWithOptions(r.Context(), s.panel, o.Protocol, o.InboundID, o.Username, o.TelegramID, o.VolumeGB, days, o.LimitIP, false)
+	effCfg := s.effectiveConfig(r.Context())
+	connText, err := service.ProvisionOrderAccounts(r.Context(), s.panel, s.store, effCfg, o)
 	if err != nil {
 		_ = s.store.SetOrderStatus(r.Context(), o.ID, "failed")
 		http.Redirect(w, r, "/orders?msg=خطا+در+ساخت+اکانت+پنل", http.StatusSeeOther)
 		return
 	}
-	_, _ = s.store.CreateAccount(r.Context(), store.Account{
-		TelegramID:    o.TelegramID,
-		OrderID:       o.ID,
-		InboundID:     o.InboundID,
-		Protocol:      o.Protocol,
-		Username:      created.Email,
-		PanelIdentity: created.Identity,
-		Credential:    created.Credential,
-		SubID:         created.SubID,
-		VolumeGB:      o.VolumeGB,
-		ExpiryMS:      created.ExpiryMS,
-	})
 	_ = s.store.SetOrderStatus(r.Context(), o.ID, "paid")
 
 	if s.notifier != nil {
-		if inb, err := s.panel.GetInbound(r.Context(), o.InboundID); err == nil {
-			effCfg := s.effectiveConfig(r.Context())
-			if txt, err := service.RenderConnection(effCfg, o.Protocol, inb, created.Email, created.Credential, created.Identity, created.SubID); err == nil {
-				s.notifier.NotifyUser(o.TelegramID, "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n"+txt)
-			}
-		}
+		s.notifier.NotifyUser(o.TelegramID, "✅ پرداخت شما تأیید شد و اشتراک آماده است:\n\n"+connText)
 	}
 	http.Redirect(w, r, "/orders?msg=سفارش+تأیید+و+اکانت+ساخته+شد", http.StatusSeeOther)
 }
@@ -515,47 +499,53 @@ func (s *Server) handlePlanCreate(w http.ResponseWriter, r *http.Request) {
 		liveMap[inb.ID] = inb
 	}
 
-	createdCount := 0
+	var validIDs []string
+	protoSet := make(map[string]bool)
+	var firstID int
+	var lastProto string
 	for _, iid := range inboundIDs {
 		inb, ok := liveMap[iid]
 		protocol := strings.ToLower(strings.TrimSpace(inb.Protocol))
 		if !ok || !service.IsSupportedProtocol(protocol) {
 			continue
 		}
-
-		title := baseTitle
-		if len(inboundIDs) > 1 && strings.TrimSpace(inb.Remark) != "" {
-			title = fmt.Sprintf("%s (%s)", baseTitle, inb.Remark)
+		if firstID == 0 {
+			firstID = iid
 		}
-
-		code := baseCode
-		if code == "" {
-			code = fmt.Sprintf("plan-%d-inb%d", time.Now().Unix()%100000, iid)
-		} else if len(inboundIDs) > 1 {
-			code = fmt.Sprintf("%s-inb%d", baseCode, iid)
-		}
-
-		if _, err := s.store.CreatePlan(r.Context(), store.Plan{
-			Code:         code,
-			Title:        title,
-			Protocol:     protocol,
-			VolumeGB:     vol,
-			DurationDays: days,
-			LimitIP:      limitIP,
-			Price:        price,
-			PriceUSD:     priceUSD,
-			InboundID:    iid,
-		}); err == nil {
-			createdCount++
-		}
+		validIDs = append(validIDs, strconv.Itoa(iid))
+		protoSet[protocol] = true
+		lastProto = protocol
 	}
-
-	if createdCount == 0 {
+	if len(validIDs) == 0 {
 		http.Redirect(w, r, "/plans?msg=خطا+در+ثبت+پلن+برای+Inboundهای+انتخابی", http.StatusSeeOther)
 		return
 	}
-	msg := fmt.Sprintf("%d+پلن+جدید+با+موفقیت+ثبت+شد", createdCount)
-	http.Redirect(w, r, "/plans?msg="+msg, http.StatusSeeOther)
+
+	planProto := lastProto
+	if len(protoSet) > 1 {
+		planProto = "multi"
+	}
+	code := baseCode
+	if code == "" {
+		code = fmt.Sprintf("plan-%d", time.Now().Unix()%100000)
+	}
+
+	if _, err := s.store.CreatePlan(r.Context(), store.Plan{
+		Code:         code,
+		Title:        baseTitle,
+		Protocol:     planProto,
+		VolumeGB:     vol,
+		DurationDays: days,
+		LimitIP:      limitIP,
+		Price:        price,
+		PriceUSD:     priceUSD,
+		InboundID:    firstID,
+		InboundIDs:   strings.Join(validIDs, ","),
+	}); err != nil {
+		http.Redirect(w, r, "/plans?msg=خطا+در+ثبت+پلن", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/plans?msg=پلن+جدید+با+موفقیت+ثبت+شد", http.StatusSeeOther)
 }
 
 func (s *Server) handlePlanToggle(w http.ResponseWriter, r *http.Request) {
@@ -914,7 +904,7 @@ const templatesHTML = `
     <tr>
       <td>{{.Code}}</td><td>{{.Title}}</td><td>{{upper .Protocol}}</td>
       <td>{{fmtVol .VolumeGB}} / {{.DurationDays}} روز</td><td>{{.LimitIP}}</td>
-      <td>{{.Price}} / ${{.PriceUSD}}</td><td>{{.InboundID}}</td>
+      <td>{{.Price}} / ${{.PriceUSD}}</td><td>{{.InboundIDs}}</td>
       <td>{{if .Enabled}}<span class="badge badge-ok">فعال</span>{{else}}<span class="badge badge-bad">غیرفعال</span>{{end}}</td>
       <td style="display:flex;gap:6px">
         <form method="post" action="/plans/toggle" style="margin:0">

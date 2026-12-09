@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -107,6 +108,8 @@ func (s *Store) migrateFeatures(ctx context.Context) error {
 		`ALTER TABLE users ADD COLUMN wallet_balance INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN referred_by INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE plans ADD COLUMN inbound_ids TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE orders ADD COLUMN inbound_ids TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE orders ADD COLUMN discount_code TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE orders ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'card'`,
@@ -226,6 +229,21 @@ func (s *Store) migrateFeatures(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func ParseInboundIDs(csv string, fallback int) []int {
+	seen := make(map[int]bool)
+	var out []int
+	for _, part := range strings.Split(csv, ",") {
+		if id, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 && fallback > 0 {
+		out = append(out, fallback)
+	}
+	return out
 }
 
 // --- Discounts ---
