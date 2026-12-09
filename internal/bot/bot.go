@@ -492,15 +492,11 @@ func (b *Bot) effectiveConfig(ctx context.Context) (*config.Config, *oxapay.Clie
 }
 
 func (b *Bot) showPaymentOptions(ctx context.Context, uid, orderID, priceToman int64, priceUSD float64) {
-	cfg, oxa := b.effectiveConfig(ctx)
-	if oxa.Enabled() && (priceUSD > 0 || cfg.DollarRateToman > 0) {
-		usd := priceUSD
-		if usd <= 0 && cfg.DollarRateToman > 0 {
-			usd = float64(priceToman) / float64(cfg.DollarRateToman)
-		}
+	_, oxa := b.effectiveConfig(ctx)
+	if oxa.Enabled() && priceUSD > 0 {
 		text := fmt.Sprintf(
-			"سفارش #%d ثبت شد.\nمبلغ: %d تومان (معادل %.2f دلار)\nروش پرداخت را انتخاب کنید:",
-			orderID, priceToman, usd,
+			"سفارش #%d ثبت شد.\nمبلغ کارت‌به‌کارت: %d تومان\nمبلغ درگاه رمزارزی (OxaPay): %.2f دلار\nروش پرداخت را انتخاب کنید:",
+			orderID, priceToman, priceUSD,
 		)
 		kb := tgbotapi.NewInlineKeyboardMarkup(
 			[]tgbotapi.InlineKeyboardButton{
@@ -529,18 +525,15 @@ func (b *Bot) selectCardPayment(ctx context.Context, uid, orderID int64) {
 }
 
 func (b *Bot) startOxaPayPayment(ctx context.Context, uid, orderID int64) {
-	cfg, oxa := b.effectiveConfig(ctx)
+	_, oxa := b.effectiveConfig(ctx)
 	o, err := b.store.GetOrder(ctx, orderID)
 	if err != nil || o.TelegramID != uid {
 		b.sendText(uid, "سفارش یافت نشد.")
 		return
 	}
 	usd := o.PriceUSD
-	if usd <= 0 && cfg.DollarRateToman > 0 {
-		usd = float64(o.Price) / float64(cfg.DollarRateToman)
-	}
 	if usd <= 0 {
-		b.sendText(uid, "مبلغ دلاری برای این سفارش تنظیم نشده است.")
+		b.sendText(uid, "مبلغ دلاری برای این پلن تنظیم نشده است.")
 		return
 	}
 	inv, err := oxa.CreateInvoice(ctx, usd, fmt.Sprintf("order-%d", o.ID), fmt.Sprintf("VPN %s", o.Username))

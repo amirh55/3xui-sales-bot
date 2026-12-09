@@ -531,7 +531,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"cardholder_name":      strings.TrimSpace(r.FormValue("cardholder_name")),
 			"card_bank_name":       strings.TrimSpace(r.FormValue("card_bank_name")),
 			"payment_instructions": strings.TrimSpace(r.FormValue("payment_instructions")),
-			"dollar_rate_toman":    strings.TrimSpace(r.FormValue("dollar_rate_toman")),
 			"test_inbound_id":      strings.TrimSpace(r.FormValue("test_inbound_id")),
 			"vpn_public_host":      strings.TrimSpace(r.FormValue("vpn_public_host")),
 			"xui_sub_url":          strings.TrimRight(strings.TrimSpace(r.FormValue("xui_sub_url")), "/"),
@@ -910,10 +909,6 @@ function toggleAllInbounds(checked) {
       <div class="field">
         <label for="s_oxa">کلید مرچنت OxaPay {{if .OxaMask}}(فعلی: {{.OxaMask}}){{end}}</label>
         <input id="s_oxa" name="oxapay_merchant_api_key" type="password" value="">
-      </div>
-      <div class="field">
-        <label for="s_usd_rate">نرخ دلار (تومان)</label>
-        <input id="s_usd_rate" name="dollar_rate_toman" type="number" min="0" value="{{.Cfg.DollarRateToman}}">
       </div>
     </div>
     <label class="check-row"><input type="checkbox" name="oxapay_fee_by_payer" {{if .Cfg.OxaPayFeeByPayer}}checked{{end}}> کارمزد شبکه بر عهده خریدار باشد</label>
